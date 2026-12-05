@@ -189,8 +189,8 @@ fn a_running_job_keeps_the_host_up_without_spinning() {
     let engine = Counted { inner: TestEngine::default(), ready_calls: ready_calls.clone() };
     let (path, host) = start("busy", Setup { grace: Duration::from_millis(50), ..Setup::default() }, Box::new(engine));
     let mut a = Client::at(&path).unwrap();
-    a.call("test", job(400), true, WAIT).unwrap();
     let started = Instant::now();
+    a.call("test", job(400), true, WAIT).unwrap();
     drop(a);
     host.join().unwrap();
     assert!(started.elapsed() >= Duration::from_millis(400), "exited during the job: {:?}", started.elapsed());
