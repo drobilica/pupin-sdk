@@ -24,14 +24,20 @@ impl Wake {
         Ok(Ringer(self.0.try_clone()?))
     }
 
-    pub fn drain(&self) {
+    /// Clears it; whether it had been rung.
+    pub fn drain(&self) -> bool {
         let mut buf = [0u8; 8];
         // SAFETY: an 8-byte read from our non-blocking eventfd.
-        unsafe { libc::read(self.0.as_raw_fd(), buf.as_mut_ptr().cast(), 8) };
+        unsafe { libc::read(self.0.as_raw_fd(), buf.as_mut_ptr().cast(), 8) == 8 }
     }
 }
 
 impl Ringer {
+    /// The fd, left open for good: a signal handler may ring it at any time.
+    pub(crate) fn leak(self) -> RawFd {
+        std::os::fd::IntoRawFd::into_raw_fd(self.0)
+    }
+
     pub fn ring(&self) {
         let one = 1u64.to_ne_bytes();
         // SAFETY: an 8-byte write to our eventfd.

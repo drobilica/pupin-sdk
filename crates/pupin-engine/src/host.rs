@@ -3,10 +3,12 @@
 
 use crate::access::{self, Allowed, DEVICE_UID};
 use crate::engine::{Engine, Refusal};
+use crate::wake::Wake;
 use megalink_proto::{Body, Done, EngineEvent, EngineReply, Engines, Envelope, Failure, FailureCode, Reader};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 const CONTROL_IDLE: Duration = Duration::from_secs(30);
@@ -124,6 +126,15 @@ pub struct Host {
     control_idle: Duration,
     idle_grace: Option<Duration>,
     idle_since: Instant,
+    stop: Option<Wake>,
+}
+
+static STOP_FD: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn ring_stop(_signal: libc::c_int) {
+    let one = 1u64.to_ne_bytes();
+    // SAFETY: write(2) on an eventfd is async-signal-safe; the fd is never closed.
+    unsafe { libc::write(STOP_FD.load(Ordering::Relaxed), one.as_ptr().cast(), 8) };
 }
 
 impl Default for Host {
@@ -143,7 +154,29 @@ impl Host {
             control_idle: CONTROL_IDLE,
             idle_grace: None,
             idle_since: Instant::now(),
+            stop: None,
         }
+    }
+
+    /// Return from [`run`](Host::run) on SIGTERM or SIGINT, so the engines are dropped and park
+    /// their hardware. For one host per process.
+    pub fn stop_on_signals(&mut self) -> io::Result<()> {
+        let wake = Wake::new()?;
+        STOP_FD.store(wake.ringer()?.leak(), Ordering::Relaxed);
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            // SAFETY: installs a handler that only writes to an eventfd.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = ring_stop as *const () as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+                if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        self.stop = Some(wake);
+        Ok(())
     }
 
     /// The user whose control always wins (the device UI); [`DEVICE_UID`] unless changed.
@@ -177,6 +210,9 @@ impl Host {
             }
             let was_kept = self.kept();
             let woken = self.wait(now)?;
+            if self.stop.as_ref().is_some_and(Wake::drain) {
+                return Ok(());
+            }
             let now = Instant::now();
             self.accept();
             self.serve_requests(now);
@@ -220,6 +256,7 @@ impl Host {
             }
             engine_fds.push(start..fds.len());
         }
+        fds.extend(self.stop.as_ref().map(|w| poll_in(w.as_raw_fd())));
         for c in &self.conns {
             fds.push(libc::pollfd { fd: c.stream.as_raw_fd(), events: libc::POLLIN | if c.out.is_empty() { 0 } else { libc::POLLOUT }, revents: 0 });
         }

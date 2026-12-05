@@ -11,6 +11,7 @@ pub const SCAN_SECS: u32 = 30;
 pub const SCAN_MAX_SECS: u32 = 600;
 /// The most signals a scan lists; it goes on saving new ones past that.
 pub const HEARD_MAX: usize = 50;
+pub const SEND_MAX_REPEATS: u32 = 20;
 /// The text form's limit: `megalink` waits 60 s for a job to end.
 const TEXT_SCAN_MAX_SECS: u32 = 50;
 
@@ -58,7 +59,8 @@ pub struct Scan {
     pub keep_raw: bool,
 }
 
-/// Sends a saved signal `repeats` times (0: the protocol's own count).
+/// Sends a saved signal `repeats` times (0: the protocol's own count; at most
+/// [`SEND_MAX_REPEATS`]).
 #[derive(Clone, PartialEq, Message)]
 pub struct Send {
     #[prost(string, tag = "1")]
@@ -280,7 +282,7 @@ impl super::TextApi for Text {
             ["get"] => Op::Get(Get {}),
             ["scan", rest @ ..] => Op::Scan(scan(rest)?),
             ["send", name] => Op::Send(Send { name: name.to_string(), repeats: 0 }),
-            ["send", name, n] => Op::Send(Send { name: name.to_string(), repeats: number(n, 20, "repeats")? }),
+            ["send", name, n] => Op::Send(Send { name: name.to_string(), repeats: number(n, SEND_MAX_REPEATS, "repeats")? }),
             ["stop"] => Op::Stop(Stop {}),
             ["list"] => Op::List(List {}),
             ["show", name] => Op::Show(Show { name: name.to_string() }),

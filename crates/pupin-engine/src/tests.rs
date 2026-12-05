@@ -150,6 +150,26 @@ fn the_host_exits_after_the_idle_grace() {
     assert!(left.elapsed() >= Duration::from_millis(150), "not before the grace: {:?}", left.elapsed());
 }
 
+#[test]
+fn sigterm_ends_the_host_and_drops_its_engines() {
+    let dir = std::env::temp_dir().join(format!("pupin-engine-sigterm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("test.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let host = std::thread::spawn(move || {
+        let mut host = Host::new();
+        host.stop_on_signals().unwrap();
+        host.serve(listener, Box::new(TestEngine::default())).unwrap();
+        host.run().unwrap();
+    });
+    let mut a = Client::at(&path).unwrap();
+    a.call("test", ping(), false, WAIT).unwrap();
+    // SAFETY: the host's handler is installed, so the signal only rings its eventfd.
+    unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+    host.join().unwrap();
+}
+
 /// The test engine, counting how often the host wakes it.
 struct Counted {
     inner: TestEngine,
