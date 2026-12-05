@@ -622,7 +622,7 @@ fn radio_files_rename_and_subghz_settings_have_text_forms() {
         let api = crate::api::text(engine).unwrap();
         let call = api.parse("rename Gate \"Front gate\"").unwrap();
         assert!(api.needs_control(&call), "{engine}");
-        assert!(api.usage().contains("rename NAME TO") || api.usage().contains("rename REMOTE TO"), "{engine}");
+        assert!(api.usage().contains("rename NAME TO") || api.usage().contains("rename REMOTE [BUTTON] TO"), "{engine}");
     }
     let api = crate::api::text("subghz").unwrap();
     assert!(matches!(subghz::decode(&api.parse("rename a b").unwrap()), Some(Op::Rename(Rename { name, to })) if name == "a" && to == "b"));
@@ -651,4 +651,25 @@ fn put_takes_its_file_from_input() {
         let api = crate::api::text(engine).unwrap();
         assert!(api.input(&api.parse("put x").unwrap(), "text".into()).is_some(), "{engine}");
     }
+}
+
+#[test]
+fn ir_buttons_are_listed_renamed_deleted_and_held() {
+    use crate::api::ir::{self, Button, DeleteButton, Op, Remote, RenameButton, Send, State};
+    let api = crate::api::text("ir").unwrap();
+    let op = |w: &str| ir::decode(&api.parse(w).unwrap());
+    assert_eq!(op("rename TV Power \"Power off\""), Some(Op::RenameButton(RenameButton { remote: "TV".into(), button: "Power".into(), to: "Power off".into() })));
+    assert_eq!(op("delete TV Power"), Some(Op::DeleteButton(DeleteButton { remote: "TV".into(), button: "Power".into() })));
+    assert_eq!(op("send TV Power hold"), Some(Op::Send(Send { remote: "TV".into(), button: "Power".into(), hold: true })));
+    assert!(!api.needs_control(&api.parse("buttons TV").unwrap()));
+    assert!(api.needs_control(&api.parse("delete TV Power").unwrap()));
+    let remote = Remote {
+        name: "TV".into(),
+        buttons: vec![
+            Button { name: "Power".into(), signal: "NEC 04/08".into(), sendable: true },
+            Button { name: "Odd".into(), signal: "RAW 455 kHz, 12 pulses".into(), sendable: false },
+        ],
+    };
+    assert_eq!(api.reply(&ir::remote_reply(State::default(), remote)), "Power: NEC 04/08\nOdd: RAW 455 kHz, 12 pulses (cannot be sent)");
+    assert_eq!(api.reply(&ir::remote_reply(State::default(), Remote { name: "TV".into(), buttons: vec![] })), "TV: no buttons");
 }

@@ -10,10 +10,14 @@ pub const LEARN_SECS: u32 = 20;
 pub const LEARN_MAX_SECS: u32 = 60;
 /// The text form's limit: `megalink` waits 60 s for a job to end.
 const TEXT_LEARN_MAX_SECS: u32 = 50;
+/// A held send stops this long after the last `Send` that renewed it.
+pub const HOLD_RENEW_MS: u64 = 300;
+/// A held send stops after this long, renewed or not.
+pub const HOLD_MAX_SECS: u64 = 60;
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Call {
-    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13")]
     pub op: Option<Op>,
 }
 
@@ -39,6 +43,12 @@ pub enum Op {
     Rename(Rename),
     #[prost(message, tag = "10")]
     Put(Put),
+    #[prost(message, tag = "11")]
+    Buttons(Buttons),
+    #[prost(message, tag = "12")]
+    RenameButton(RenameButton),
+    #[prost(message, tag = "13")]
+    DeleteButton(DeleteButton),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -60,12 +70,63 @@ pub struct Save {
     pub button: String,
 }
 
+/// Sends a saved button. With `hold` it is sent again and again until `Stop`, or until
+/// [`HOLD_RENEW_MS`] pass without a `Send` of the same button renewing it, at most
+/// [`HOLD_MAX_SECS`].
 #[derive(Clone, PartialEq, Message)]
 pub struct Send {
     #[prost(string, tag = "1")]
     pub remote: String,
     #[prost(string, tag = "2")]
     pub button: String,
+    #[prost(bool, tag = "3")]
+    pub hold: bool,
+}
+
+/// A saved remote's buttons, answered in [`Reply::remote`].
+#[derive(Clone, PartialEq, Message)]
+pub struct Buttons {
+    #[prost(string, tag = "1")]
+    pub remote: String,
+}
+
+/// Refused when the remote has a button named `to` already.
+#[derive(Clone, PartialEq, Message)]
+pub struct RenameButton {
+    #[prost(string, tag = "1")]
+    pub remote: String,
+    #[prost(string, tag = "2")]
+    pub button: String,
+    #[prost(string, tag = "3")]
+    pub to: String,
+}
+
+/// The remote stays, even with no buttons left.
+#[derive(Clone, PartialEq, Message)]
+pub struct DeleteButton {
+    #[prost(string, tag = "1")]
+    pub remote: String,
+    #[prost(string, tag = "2")]
+    pub button: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Remote {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(message, repeated, tag = "2")]
+    pub buttons: Vec<Button>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Button {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// What it sends, e.g. "NEC 04/08" or "RAW 38 kHz, 67 pulses".
+    #[prost(string, tag = "2")]
+    pub signal: String,
+    #[prost(bool, tag = "3")]
+    pub sendable: bool,
 }
 
 /// Ends a learn.
@@ -121,9 +182,13 @@ pub struct Reply {
     pub state: Option<State>,
     #[prost(oneof = "Answer", tags = "2, 3, 4")]
     pub answer: Option<Answer>,
+    /// What `Buttons` asked for.
+    #[prost(message, optional, tag = "5")]
+    pub remote: Option<Remote>,
 }
 
-/// A job finished; an empty `error` is success. `summary` is the signal a learn heard.
+/// A job finished; an empty `error` is success. `summary` is the signal a learn heard, or how
+/// many times a held send went out.
 #[derive(Clone, PartialEq, Message)]
 pub struct Done {
     #[prost(enumeration = "Job", tag = "1")]
@@ -157,7 +222,7 @@ pub fn decode(call: &[u8]) -> Option<Op> {
 }
 
 pub fn needs_control(call: &[u8]) -> bool {
-    !matches!(decode(call), Some(Op::Get(_) | Op::List(_) | Op::Show(_)))
+    !matches!(decode(call), Some(Op::Get(_) | Op::List(_) | Op::Show(_) | Op::Buttons(_)))
 }
 
 pub fn event(happened: Happened) -> Vec<u8> {
@@ -165,7 +230,19 @@ pub fn event(happened: Happened) -> Vec<u8> {
 }
 
 pub fn reply(state: State, answer: Option<Answer>) -> Vec<u8> {
-    Reply { state: Some(state), answer }.encode_to_vec()
+    Reply { state: Some(state), answer, remote: None }.encode_to_vec()
+}
+
+pub fn remote_reply(state: State, remote: Remote) -> Vec<u8> {
+    Reply { state: Some(state), answer: None, remote: Some(remote) }.encode_to_vec()
+}
+
+fn describe_remote(r: &Remote) -> String {
+    if r.buttons.is_empty() {
+        return format!("{}: no buttons", r.name);
+    }
+    let lines = r.buttons.iter().map(|b| format!("{}: {}{}", b.name, b.signal, if b.sendable { "" } else { " (cannot be sent)" }));
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 fn describe(s: &State) -> String {
@@ -196,6 +273,7 @@ fn done_text(d: &Done) -> Result<String, String> {
     match d.job() {
         _ if !d.error.is_empty() => Err(d.error.clone()),
         Job::Learning => Ok(format!("learned {}", d.summary)),
+        _ if !d.summary.is_empty() => Ok(format!("sent {}", d.summary)),
         _ => Ok("sent".into()),
     }
 }
@@ -215,12 +293,16 @@ impl super::TextApi for Text {
             ["learn"] => Op::Learn(Learn { secs: 0 }),
             ["learn", s] => Op::Learn(Learn { secs: s.parse().ok().filter(|s| (1..=TEXT_LEARN_MAX_SECS).contains(s)).ok_or_else(|| format!("not 1 to {TEXT_LEARN_MAX_SECS} seconds: {s}"))? }),
             ["save", _, _] => Op::Save(Save { remote: w[1].into(), button: w[2].into() }),
-            ["send", _, _] => Op::Send(Send { remote: w[1].into(), button: w[2].into() }),
+            ["send", _, _] => Op::Send(Send { remote: w[1].into(), button: w[2].into(), hold: false }),
+            ["send", _, _, "hold"] => Op::Send(Send { remote: w[1].into(), button: w[2].into(), hold: true }),
+            ["buttons", remote] => Op::Buttons(Buttons { remote: remote.to_string() }),
             ["stop"] => Op::Stop(Stop {}),
             ["list"] => Op::List(List {}),
             ["show", name] => Op::Show(Show { name: name.to_string() }),
             ["delete", name] => Op::Delete(Delete { name: name.to_string() }),
+            ["delete", _, _] => Op::DeleteButton(DeleteButton { remote: w[1].into(), button: w[2].into() }),
             ["rename", name, to] => Op::Rename(Rename { name: name.to_string(), to: to.to_string() }),
+            ["rename", _, _, _] => Op::RenameButton(RenameButton { remote: w[1].into(), button: w[2].into(), to: w[3].into() }),
             ["put", name, rest @ ..] => Op::Put(Put::parse(name, rest)?),
             _ => return Err(format!("ir: {}", self.usage())),
         };
@@ -240,9 +322,10 @@ impl super::TextApi for Text {
 
     fn reply(&self, data: &[u8]) -> String {
         let Ok(r) = Reply::decode(data) else { return "undecodable reply".into() };
-        match r.answer {
-            Some(answer) => super::files::text(answer, "no remotes"),
-            None => describe(&r.state.unwrap_or_default()),
+        match (r.answer, r.remote) {
+            (Some(answer), _) => super::files::text(answer, "no remotes"),
+            (None, Some(remote)) => describe_remote(&remote),
+            (None, None) => describe(&r.state.unwrap_or_default()),
         }
     }
 
@@ -267,6 +350,6 @@ impl super::TextApi for Text {
     }
 
     fn usage(&self) -> &'static str {
-        "get | learn [SECS] | save REMOTE BUTTON | send REMOTE BUTTON | stop | list | show REMOTE | delete REMOTE | rename REMOTE TO | put REMOTE [replace] < FILE"
+        "get | learn [SECS] | save REMOTE BUTTON | send REMOTE BUTTON [hold] | stop | list | show REMOTE | buttons REMOTE | delete REMOTE [BUTTON] | rename REMOTE [BUTTON] TO | put REMOTE [replace] < FILE"
     }
 }
