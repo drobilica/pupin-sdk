@@ -16,7 +16,7 @@ pub struct Envelope {
     pub id: u32,
     #[prost(
         oneof = "Body",
-        tags = "10, 11, 12, 13, 20, 30, 31, 40, 41, 50, 51, 60, 61, 62, 63, 70, 71, 72"
+        tags = "10, 11, 12, 13, 20, 30, 31, 40, 41, 50, 51, 60, 61, 62, 63, 70, 71, 72, 73"
     )]
     pub body: Option<Body>,
 }
@@ -59,6 +59,8 @@ pub enum Body {
     State(State),
     #[prost(message, tag = "72")]
     Mirror(Mirror),
+    #[prost(message, tag = "73")]
+    Wake(Wake),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -221,6 +223,10 @@ pub struct State {
     #[prost(bool, tag = "4")]
     pub mirror: bool,
 }
+
+/// Turns the screen on and restarts its idle timer, as a key press would, without the key.
+#[derive(Clone, PartialEq, Message)]
+pub struct Wake {}
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Mirror {

@@ -54,6 +54,15 @@ impl Key {
 
     /// A name from [`Key::name`], or a bare single character.
     pub fn parse(s: &str) -> Option<Key> {
+        for (prefix, wrap) in [("char:", Key::Char as fn(char) -> Key), ("ctrl:", Key::Ctrl), ("alt:", Key::Alt)] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                let mut it = rest.chars();
+                return match (it.next(), it.next()) {
+                    (Some(c), None) => Some(wrap(c)),
+                    _ => None,
+                };
+            }
+        }
         let s = s.trim();
         Some(match s {
             "up" => Key::Up,
@@ -111,6 +120,17 @@ impl Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_round_trip_including_space_and_colon() {
+        for k in [Key::Char(' '), Key::Char(':'), Key::Ctrl('c'), Key::Alt('x'), Key::Enter, Key::PageUp, Key::Char('q')] {
+            assert_eq!(Key::parse(&k.name()), Some(k), "{:?}", k.name());
+        }
+        assert_eq!(Key::parse("x"), Some(Key::Char('x')));
+        assert_eq!(Key::parse(" enter "), Some(Key::Enter));
+        assert_eq!(Key::parse("char:"), None);
+        assert_eq!(Key::parse("char:ab"), None);
+    }
 
     #[test]
     fn names_round_trip() {
