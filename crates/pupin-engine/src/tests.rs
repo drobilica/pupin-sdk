@@ -673,3 +673,40 @@ fn ir_buttons_are_listed_renamed_deleted_and_held() {
     assert_eq!(api.reply(&ir::remote_reply(State::default(), remote)), "Power: NEC 04/08\nOdd: RAW 455 kHz, 12 pulses (cannot be sent)");
     assert_eq!(api.reply(&ir::remote_reply(State::default(), Remote { name: "TV".into(), buttons: vec![] })), "TV: no buttons");
 }
+
+#[test]
+fn ir_library_text_calls_round_trip() {
+    use crate::api::{TextApi, ir::*};
+    let text = Text;
+    let library = text.parse("library TV").unwrap();
+    assert_eq!(decode(&library), Some(Op::Library(Library { kind: "TV".into() })));
+    assert!(!text.needs_control(&library));
+    let target = CodeAt { kind: "TV".into(), brand: "Samsung".into(), button: "Power".into(), index: 2 };
+    for (words, op) in [
+        ("sweep TV Samsung Power 2", Op::Sweep(target.clone())),
+        ("send-code TV Samsung Power 2", Op::SendCode(target.clone())),
+        ("save-code TV Samsung Power 2 den power", Op::SaveCode(SaveCode {
+            code: Some(target.clone()), remote: "den".into(), button_name: "power".into(),
+        })),
+    ] {
+        let call = text.parse(words).unwrap();
+        assert_eq!(decode(&call), Some(op));
+        assert!(text.needs_control(&call));
+    }
+    let code = event(Happened::Code(Code { at: Some(target), total: 4, proto: "NEC".into() }));
+    assert_eq!(text.event(&code), "Power 3/4 NEC");
+}
+
+#[test]
+fn nfc_text_calls_show_the_last_tag_and_parse_a_typed_uid() {
+    use crate::api::{TextApi, nfc::*};
+    let text = Text;
+    let show = text.parse("show").unwrap();
+    assert_eq!(decode(&show), Some(Op::Show(Show { name: String::new(), details_only: true })));
+    assert!(!text.needs_control(&show));
+    let emulate = text.parse(r#"emulate-uid "04 12 34 56 78 9A BC" 5"#).unwrap();
+    assert_eq!(decode(&emulate), Some(Op::Emulate(Emulate { uid: vec![4, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC], secs: 5, name: String::new() })));
+    assert!(text.needs_control(&emulate));
+    assert!(text.parse("emulate-uid 012345").is_err());
+    assert!(text.parse("emulate-uid ffffffgf").is_err());
+}

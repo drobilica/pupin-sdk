@@ -78,6 +78,9 @@ pub struct Emulate {
     pub name: String,
     #[prost(uint32, tag = "2")]
     pub secs: u32,
+    /// When set, emulate this 4- or 7-byte NFC-A UID instead of opening a saved tag.
+    #[prost(bytes = "vec", tag = "3")]
+    pub uid: Vec<u8>,
 }
 
 /// Ends a read or an emulation.
@@ -85,13 +88,20 @@ pub struct Emulate {
 pub struct Stop {}
 
 #[derive(Clone, PartialEq, Message)]
-pub struct List {}
+pub struct List {
+    /// Exclude amiibo figures.
+    #[prost(bool, tag = "1")]
+    pub tags_only: bool,
+}
 
-/// A saved tag's file.
+/// A saved tag, or the last tag read when the name is empty.
 #[derive(Clone, PartialEq, Message)]
 pub struct Show {
     #[prost(string, tag = "1")]
     pub name: String,
+    /// Return the structured details without the Flipper file.
+    #[prost(bool, tag = "2")]
+    pub details_only: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -163,6 +173,47 @@ pub struct Reply {
     pub state: Option<State>,
     #[prost(oneof = "Answer", tags = "2, 3, 4")]
     pub answer: Option<Answer>,
+    #[prost(message, optional, tag = "5")]
+    pub details: Option<TagDetails>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct TagDetails {
+    #[prost(message, optional, tag = "1")]
+    pub tag: Option<Tag>,
+    #[prost(bool, tag = "2")]
+    pub can_save: bool,
+    #[prost(bool, tag = "3")]
+    pub can_emulate: bool,
+    #[prost(string, tag = "4")]
+    pub saved_as: String,
+    #[prost(string, tag = "5")]
+    pub memory_unit: String,
+    #[prost(message, repeated, tag = "6")]
+    pub memory: Vec<MemoryRow>,
+    #[prost(message, repeated, tag = "7")]
+    pub records: Vec<NdefRecord>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct MemoryRow {
+    #[prost(uint32, tag = "1")]
+    pub index: u32,
+    /// Hex bytes, with ?? for unknown or masked bytes. Empty means unread.
+    #[prost(string, tag = "2")]
+    pub data: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct NdefRecord {
+    #[prost(string, tag = "1")]
+    pub label: String,
+    #[prost(string, tag = "2")]
+    pub kind: String,
+    #[prost(uint32, tag = "3")]
+    pub bytes: u32,
+    #[prost(string, tag = "4")]
+    pub content: String,
 }
 
 /// A job finished; an empty `error` is success. `summary` says what it did.
@@ -207,10 +258,14 @@ pub fn event(happened: Happened) -> Vec<u8> {
 }
 
 pub fn reply(state: State, answer: Option<Answer>) -> Vec<u8> {
-    Reply { state: Some(state), answer }.encode_to_vec()
+    Reply { state: Some(state), answer, details: None }.encode_to_vec()
 }
 
 /// One line: kind, UID, ATQA and SAK, memory, NDEF.
+pub fn details_reply(state: State, answer: Option<Answer>, details: TagDetails) -> Vec<u8> {
+    Reply { state: Some(state), answer, details: Some(details) }.encode_to_vec()
+}
+
 pub fn describe_tag(t: &Tag) -> String {
     let mut words = vec![format!("{} {} (ATQA {:04X}, SAK {:02X})", t.kind, t.uid, t.atqa, t.sak)];
     if t.memory > 0 {
@@ -269,6 +324,14 @@ fn technology(word: &str) -> Option<Technology> {
     })
 }
 
+pub fn parse_uid(text: &str) -> Option<Vec<u8>> {
+    let digits: String = text.split_ascii_whitespace().collect();
+    if !matches!(digits.len(), 8 | 14) || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..digits.len()).step_by(2).map(|i| u8::from_str_radix(&digits[i..i + 2], 16).ok()).collect()
+}
+
 pub struct Text;
 
 impl super::TextApi for Text {
@@ -290,11 +353,18 @@ impl super::TextApi for Text {
             ["read", s, t] => read(secs(s, TEXT_READ_MAX_SECS)?, technology(t).ok_or_else(|| format!("not a, b, f or v: {t}"))?),
             ["save"] => Op::Save(Save::default()),
             ["save", name] => Op::Save(Save { name: name.to_string() }),
-            ["emulate", name] => Op::Emulate(Emulate { name: name.to_string(), secs: 0 }),
-            ["emulate", name, s] => Op::Emulate(Emulate { name: name.to_string(), secs: secs(s, EMULATE_MAX_SECS)? }),
+            ["emulate", name] => Op::Emulate(Emulate { name: name.to_string(), ..Emulate::default() }),
+            ["emulate", name, s] => Op::Emulate(Emulate { name: name.to_string(), secs: secs(s, EMULATE_MAX_SECS)?, uid: Vec::new() }),
+            ["emulate-uid", uid] | ["emulate-uid", uid, _] => {
+                let uid = parse_uid(uid).ok_or("UID must be 4 or 7 hex bytes")?;
+                let secs = w.get(2).map(|s| secs(s, EMULATE_MAX_SECS)).transpose()?.unwrap_or(0);
+                Op::Emulate(Emulate { name: String::new(), secs, uid })
+            }
             ["stop"] => Op::Stop(Stop {}),
-            ["list"] => Op::List(List {}),
-            ["show", name] => Op::Show(Show { name: name.to_string() }),
+            ["list"] => Op::List(List::default()),
+            ["list", "tags"] => Op::List(List { tags_only: true }),
+            ["show"] => Op::Show(Show { name: String::new(), details_only: true }),
+            ["show", name] => Op::Show(Show { name: name.to_string(), details_only: false }),
             ["delete", name] => Op::Delete(Delete { name: name.to_string() }),
             ["rename", name, to] => Op::Rename(Rename { name: name.to_string(), to: to.to_string() }),
             ["put", name, rest @ ..] => Op::Put(Put::parse(name, rest)?),
@@ -316,9 +386,10 @@ impl super::TextApi for Text {
 
     fn reply(&self, data: &[u8]) -> String {
         let Ok(r) = Reply::decode(data) else { return "undecodable reply".into() };
-        match r.answer {
-            Some(answer) => super::files::text(answer, "no tags"),
-            None => describe(&r.state.unwrap_or_default()),
+        match (r.answer, r.details) {
+            (Some(answer), _) => super::files::text(answer, "no tags"),
+            (None, Some(details)) => details.tag.as_ref().map(describe_tag).unwrap_or_else(|| "no tag".into()),
+            (None, None) => describe(&r.state.unwrap_or_default()),
         }
     }
 
@@ -343,6 +414,6 @@ impl super::TextApi for Text {
     }
 
     fn usage(&self) -> &'static str {
-        "get | read [SECS] [a|b|f|v] | save [NAME] | emulate NAME [SECS] | stop | list | show NAME | delete NAME | rename NAME TO | put NAME [replace] < FILE"
+        "get | read [SECS] [a|b|f|v] | save [NAME] | emulate NAME [SECS] | emulate-uid UID [SECS] | stop | list [tags] | show [NAME] | delete NAME | rename NAME TO | put NAME [replace] < FILE"
     }
 }
