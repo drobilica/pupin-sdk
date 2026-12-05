@@ -1,0 +1,26 @@
+# pupin-sdk
+
+The shared building blocks of [pupinOS](https://github.com/drobilica/pupinOS) software: apps,
+the home screen ([pupinUI](https://github.com/drobilica/pupinUI)), system services and the
+tools that talk to a device. Everything here is MIT licensed, so anything can build on it.
+
+| Crate | What |
+|---|---|
+| [`pupin-ui`](crates/pupin-ui) | drawing, Spleen fonts, themes, widgets and keyboard input for the 320x170 RGB565 panel of the M5Stack CardputerZero; a desktop simulator window (feature `sim`) |
+
+Coming next: the device protocol, engine APIs (Wi-Fi, Bluetooth, sound, power, …) and a client
+core shared by desktop and phone apps.
+
+## Use
+
+Rust, static binaries. Pin a release tag:
+
+```toml
+[dependencies]
+pupin-ui = { git = "https://github.com/drobilica/pupin-sdk", tag = "v0.1.0" }
+```
+
+## License
+
+[MIT](LICENSE). `pupin-ui` includes the Spleen fonts (BSD-2-Clause,
+[LICENSE.spleen](crates/pupin-ui/assets/fonts/LICENSE.spleen)).
