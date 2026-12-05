@@ -7,9 +7,10 @@ tools that talk to a device. Everything here is MIT licensed, so anything can bu
 | Crate | What |
 |---|---|
 | [`pupin-ui`](crates/pupin-ui) | drawing, Spleen fonts, themes, widgets and keyboard input for the 320x170 RGB565 panel of the M5Stack CardputerZero; a desktop simulator window (feature `sim`) |
+| [`megalink-proto`](crates/megalink-proto) | the protocol between a device and its clients: length-prefixed protobuf messages (keys, frames, screen text, apps, state) and the frame codec (changed rows, XOR with the previous frame, LZ4); no I/O |
 
-Coming next: the device protocol, engine APIs (Wi-Fi, Bluetooth, sound, power, …) and a client
-core shared by desktop and phone apps.
+Coming next: engine APIs (Wi-Fi, Bluetooth, sound, power, …), a client core shared by desktop
+and phone apps, and the `megalink` tools.
 
 ## Use
 

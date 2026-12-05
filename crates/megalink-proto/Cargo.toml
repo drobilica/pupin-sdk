@@ -1,0 +1,9 @@
+[package]
+name = "megalink-proto"
+edition.workspace = true
+version.workspace = true
+repository.workspace = true
+
+[dependencies]
+lz4_flex = { version = "0.14.2", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
+prost = { version = "0.14.6", default-features = false, features = ["derive", "std"] }

@@ -1,7 +1,9 @@
 # pupin-sdk
 
 Shared MIT crates for pupinOS software: `pupin-ui` (drawing, fonts, themes, widgets, input),
-later the device protocol, engine APIs and the client core. Used by pupinUI and apps through Cargo git dependencies pinned to a `vX.Y.Z` tag; a release is a tag.
+`megalink-proto` (device protocol, frame codec), later engine APIs and the client core.
+Used by pupinUI and apps through Cargo git dependencies pinned to a `vX.Y.Z` tag; a release is
+a tag. Protocol fields keep their tags forever; new fields and messages only add.
 
 ## Checks
 
