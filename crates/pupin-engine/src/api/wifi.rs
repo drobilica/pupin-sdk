@@ -245,30 +245,6 @@ fn describe(s: &State) -> String {
     lines.join("\n")
 }
 
-/// Words split at spaces; double quotes keep an SSID or password with spaces together.
-fn words(text: &str) -> Result<Vec<String>, String> {
-    let (mut out, mut word, mut quoted, mut started) = (Vec::new(), String::new(), false, false);
-    for c in text.chars() {
-        match c {
-            '"' => (quoted, started) = (!quoted, true),
-            c if c.is_whitespace() && !quoted => {
-                if started {
-                    out.push(std::mem::take(&mut word));
-                    started = false;
-                }
-            }
-            c => (word, started) = (word + &c.to_string(), true),
-        }
-    }
-    if quoted {
-        return Err("unclosed quote".into());
-    }
-    if started {
-        out.push(word);
-    }
-    Ok(out)
-}
-
 /// The job a call starts and the SSID it is about; none for calls that finish in their reply.
 fn job_of(op: &Op) -> Option<(Job, &str)> {
     Some(match op {
@@ -295,7 +271,7 @@ impl super::TextApi for Text {
     }
 
     fn parse(&self, text: &str) -> Result<Vec<u8>, String> {
-        let w = words(text)?;
+        let w = super::words(text)?;
         let w: Vec<&str> = w.iter().map(String::as_str).collect();
         let op = match w.as_slice() {
             ["get"] => Op::Get(Get {}),

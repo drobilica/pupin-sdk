@@ -3,6 +3,7 @@
 
 pub mod bluetooth;
 pub mod display;
+pub mod ir;
 pub mod power;
 pub mod sound;
 pub mod test;
@@ -38,9 +39,33 @@ pub trait TextApi {
 }
 
 pub fn all() -> &'static [&'static dyn TextApi] {
-    &[&bluetooth::Text, &display::Text, &power::Text, &sound::Text, &test::Text, &wifi::Text]
+    &[&bluetooth::Text, &display::Text, &ir::Text, &power::Text, &sound::Text, &test::Text, &wifi::Text]
 }
 
 pub fn text(engine: &str) -> Option<&'static dyn TextApi> {
     all().iter().copied().find(|a| a.engine() == engine)
+}
+
+/// Words split at spaces; double quotes keep a name with spaces together.
+pub(crate) fn words(text: &str) -> Result<Vec<String>, String> {
+    let (mut out, mut word, mut quoted, mut started) = (Vec::new(), String::new(), false, false);
+    for c in text.chars() {
+        match c {
+            '"' => (quoted, started) = (!quoted, true),
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    out.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            c => (word, started) = (word + &c.to_string(), true),
+        }
+    }
+    if quoted {
+        return Err("unclosed quote".into());
+    }
+    if started {
+        out.push(word);
+    }
+    Ok(out)
 }

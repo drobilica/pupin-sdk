@@ -410,3 +410,54 @@ fn the_sound_text_form_round_trips_and_waits_for_jobs() {
     assert_eq!(api.finished(&up, &done("no answer")), Some(Err("failed: no answer".into())));
     assert_eq!(api.finished(&up, &sound::event(Happened::State(state))), None);
 }
+
+#[test]
+fn the_ir_text_form_round_trips_and_waits_for_jobs() {
+    use crate::api::ir::{self, Answer, Done, Happened, Job, Names, Op, State};
+    let api = crate::api::text("ir").unwrap();
+    for words in ["get", "list", "show TV"] {
+        assert!(!api.needs_control(&api.parse(words).unwrap()), "{words}");
+    }
+    for words in ["learn", "learn 30", "save TV Power", "send TV Power", "stop", "delete TV"] {
+        assert!(api.needs_control(&api.parse(words).unwrap()), "{words}");
+    }
+    assert!(matches!(ir::decode(&api.parse(r#"send "Living room" "Vol up""#).unwrap()), Some(Op::Send(s)) if s.remote == "Living room" && s.button == "Vol up"));
+    assert!(matches!(ir::decode(&api.parse("learn").unwrap()), Some(Op::Learn(l)) if l.secs == 0));
+    assert!(api.parse("learn 51").is_err() && api.parse("learn 0").is_err() && api.parse("send TV").is_err());
+
+    let state = |job: Job| State { job: job as i32, sending: "TV/Power".into(), learned: "NEC 04/08".into(), sendable: true, ..State::default() };
+    assert_eq!(api.reply(&ir::reply(state(Job::None), None)), "idle, learned NEC 04/08");
+    assert_eq!(api.reply(&ir::reply(state(Job::Sending), None)), "sending TV/Power…, learned NEC 04/08");
+    let names = |n: &[&str]| Some(Answer::Names(Names { names: n.iter().map(|s| s.to_string()).collect() }));
+    assert_eq!(api.reply(&ir::reply(State::default(), names(&["TV", "Fan"]))), "TV\nFan");
+    assert_eq!(api.reply(&ir::reply(State::default(), names(&[]))), "no remotes");
+    assert_eq!(api.reply(&ir::reply(State::default(), Some(Answer::Text("Filetype: IR signals file\n".into())))), "Filetype: IR signals file\n");
+    assert_eq!(api.reply(&ir::reply(State { problem: "no IR device".into(), learned: "RAW 38k 67 edges".into(), ..State::default() }, None)), "idle, learned RAW 38k 67 edges (cannot be sent), no IR device");
+
+    let learn = api.parse("learn 5").unwrap();
+    assert!(api.pending(&learn, &ir::reply(state(Job::Learning), None)) && !api.pending(&learn, &ir::reply(state(Job::None), None)));
+    assert!(!api.pending(&api.parse("list").unwrap(), &ir::reply(state(Job::Learning), None)));
+    let done = |job: Job, error: &str, summary: &str| ir::event(Happened::Done(Done { job: job as i32, error: error.into(), summary: summary.into() }));
+    assert_eq!(api.finished(&learn, &done(Job::Learning, "", "NEC 04/08")), Some(Ok("learned NEC 04/08".into())));
+    assert_eq!(api.finished(&learn, &done(Job::Learning, "no signal", "")), Some(Err("no signal".into())));
+    assert_eq!(api.finished(&learn, &done(Job::Sending, "", "")), None, "another job's Done");
+    assert_eq!(api.finished(&api.parse("send TV Power").unwrap(), &done(Job::Sending, "", "")), Some(Ok("sent".into())));
+    assert_eq!(api.finished(&learn, &ir::event(Happened::State(state(Job::None)))), None);
+}
+
+#[test]
+fn a_ringer_wakes_the_wake_until_drained() {
+    use std::os::fd::AsRawFd;
+    let wake = crate::Wake::new().unwrap();
+    let readable = |w: &crate::Wake| {
+        let mut pfd = libc::pollfd { fd: w.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: polling our own eventfd without waiting.
+        unsafe { libc::poll(&mut pfd, 1, 0) == 1 }
+    };
+    assert!(!readable(&wake));
+    let ringer = wake.ringer().unwrap();
+    std::thread::spawn(move || ringer.ring()).join().unwrap();
+    assert!(readable(&wake));
+    wake.drain();
+    assert!(!readable(&wake));
+}
