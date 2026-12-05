@@ -1,6 +1,7 @@
 //! The `ir` engine's API: learn a remote's button, save it, send it, and the saved remotes.
 //! Remotes are Flipper `.ir` files, named without the extension.
 
+use super::files::Answer;
 use prost::{Enumeration, Message, Oneof};
 
 pub const NAME: &str = "ir";
@@ -31,7 +32,7 @@ pub enum Op {
     #[prost(message, tag = "6")]
     List(List),
     #[prost(message, tag = "7")]
-    Read(Read),
+    Show(Show),
     #[prost(message, tag = "8")]
     Delete(Delete),
 }
@@ -73,7 +74,7 @@ pub struct List {}
 
 /// A saved remote's file.
 #[derive(Clone, PartialEq, Message)]
-pub struct Read {
+pub struct Show {
     #[prost(string, tag = "1")]
     pub name: String,
 }
@@ -114,23 +115,8 @@ pub struct State {
 pub struct Reply {
     #[prost(message, optional, tag = "1")]
     pub state: Option<State>,
-    #[prost(oneof = "Answer", tags = "2, 3")]
+    #[prost(oneof = "Answer", tags = "2, 3, 4")]
     pub answer: Option<Answer>,
-}
-
-#[derive(Clone, PartialEq, Oneof)]
-pub enum Answer {
-    #[prost(message, tag = "2")]
-    Names(Names),
-    /// The file, in Flipper's text format.
-    #[prost(string, tag = "3")]
-    Text(String),
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct Names {
-    #[prost(string, repeated, tag = "1")]
-    pub names: Vec<String>,
 }
 
 /// A job finished; an empty `error` is success. `summary` is the signal a learn heard.
@@ -167,7 +153,7 @@ pub fn decode(call: &[u8]) -> Option<Op> {
 }
 
 pub fn needs_control(call: &[u8]) -> bool {
-    !matches!(decode(call), Some(Op::Get(_) | Op::List(_) | Op::Read(_)))
+    !matches!(decode(call), Some(Op::Get(_) | Op::List(_) | Op::Show(_)))
 }
 
 pub fn event(happened: Happened) -> Vec<u8> {
@@ -228,7 +214,7 @@ impl super::TextApi for Text {
             ["send", _, _] => Op::Send(Send { remote: w[1].into(), button: w[2].into() }),
             ["stop"] => Op::Stop(Stop {}),
             ["list"] => Op::List(List {}),
-            ["show", name] => Op::Read(Read { name: name.to_string() }),
+            ["show", name] => Op::Show(Show { name: name.to_string() }),
             ["delete", name] => Op::Delete(Delete { name: name.to_string() }),
             _ => return Err(format!("ir: {}", self.usage())),
         };
@@ -242,9 +228,7 @@ impl super::TextApi for Text {
     fn reply(&self, data: &[u8]) -> String {
         let Ok(r) = Reply::decode(data) else { return "undecodable reply".into() };
         match r.answer {
-            Some(Answer::Text(text)) => text,
-            Some(Answer::Names(n)) if n.names.is_empty() => "no remotes".into(),
-            Some(Answer::Names(n)) => n.names.join("\n"),
+            Some(answer) => super::files::text(answer, "no remotes"),
             None => describe(&r.state.unwrap_or_default()),
         }
     }

@@ -413,7 +413,8 @@ fn the_sound_text_form_round_trips_and_waits_for_jobs() {
 
 #[test]
 fn the_ir_text_form_round_trips_and_waits_for_jobs() {
-    use crate::api::ir::{self, Answer, Done, Happened, Job, Names, Op, State};
+    use crate::api::files::{Answer, Names};
+    use crate::api::ir::{self, Done, Happened, Job, Op, State};
     let api = crate::api::text("ir").unwrap();
     for words in ["get", "list", "show TV"] {
         assert!(!api.needs_control(&api.parse(words).unwrap()), "{words}");
@@ -460,4 +461,42 @@ fn a_ringer_wakes_the_wake_until_drained() {
     assert!(readable(&wake));
     wake.drain();
     assert!(!readable(&wake));
+}
+
+#[test]
+fn the_nfc_text_form_round_trips_and_waits_for_reads_only() {
+    use crate::api::files::Answer;
+    use crate::api::nfc::{self, Done, Emulation, Happened, Job, Op, State, Tag, Technology};
+    let api = crate::api::text("nfc").unwrap();
+    for words in ["get", "list", "show card"] {
+        assert!(!api.needs_control(&api.parse(words).unwrap()), "{words}");
+    }
+    for words in ["read", "read 10", "read b", "read 10 v", "save", "save card", "emulate card", "emulate card 600", "stop", "delete card"] {
+        assert!(api.needs_control(&api.parse(words).unwrap()), "{words}");
+    }
+    assert!(matches!(nfc::decode(&api.parse("read 10 f").unwrap()), Some(Op::Read(r)) if r.secs == 10 && r.technology() == Technology::F));
+    assert!(matches!(nfc::decode(&api.parse("read v").unwrap()), Some(Op::Read(r)) if r.secs == 0 && r.technology() == Technology::V));
+    assert!(matches!(nfc::decode(&api.parse("save").unwrap()), Some(Op::Save(s)) if s.name.is_empty()));
+    assert!(matches!(nfc::decode(&api.parse(r#"emulate "Office card""#).unwrap()), Some(Op::Emulate(e)) if e.name == "Office card" && e.secs == 0));
+    assert!(api.parse("read 51").is_err() && api.parse("read 10 x").is_err() && api.parse("emulate card 601").is_err() && api.parse("save a b").is_err());
+
+    let tag = Tag { kind: "NTAG215".into(), uid: "04 44 61 62 D3 2A 81".into(), atqa: 0x44, sak: 0, memory: 504, ndef: "https://example.com".into() };
+    let state = |job: Job| State {
+        job: job as i32,
+        tag: Some(tag.clone()),
+        emulation: (job == Job::Emulating).then(|| Emulation { name: "card".into(), field: true, selects: 3, reads: 5, writes: 0 }),
+        ..State::default()
+    };
+    assert_eq!(api.reply(&nfc::reply(state(Job::None), None)), "idle\nlast tag: NTAG215 04 44 61 62 D3 2A 81 (ATQA 0044, SAK 00), 504 bytes, NDEF https://example.com");
+    assert!(api.reply(&nfc::reply(state(Job::Emulating), None)).starts_with("emulating card: field on, 3 selects, 5 reads, 0 writes\n"));
+    assert_eq!(api.reply(&nfc::reply(State::default(), Some(Answer::Saved("NTAG215_04446162".into())))), "saved as NTAG215_04446162");
+
+    let read = api.parse("read 5").unwrap();
+    assert!(api.pending(&read, &nfc::reply(state(Job::Reading), None)) && !api.pending(&read, &nfc::reply(state(Job::None), None)));
+    assert!(!api.pending(&api.parse("emulate card").unwrap(), &nfc::reply(state(Job::Emulating), None)), "an emulation returns at once");
+    let done = |job: Job, error: &str, summary: &str| nfc::event(Happened::Done(Done { job: job as i32, error: error.into(), summary: summary.into() }));
+    assert_eq!(api.finished(&read, &done(Job::Reading, "", "NTAG215 04 44 61 62 D3 2A 81")), Some(Ok("read NTAG215 04 44 61 62 D3 2A 81".into())));
+    assert_eq!(api.finished(&read, &done(Job::Reading, "no tag", "")), Some(Err("no tag".into())));
+    assert_eq!(api.finished(&read, &done(Job::Emulating, "", "")), None);
+    assert_eq!(api.event(&done(Job::Emulating, "", "card: 5 reads")), "card: 5 reads");
 }
