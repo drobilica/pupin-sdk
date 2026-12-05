@@ -18,7 +18,7 @@ steps:
   down:NAME up:NAME hold and release a key
   long:NAME:MS      hold a key for MS milliseconds
   type:TEXT         tap each character of TEXT
-  text              print the screen as text (apps built on pupin-ui)
+  text              print the screen as text (apps built on pupin-gfx)
   shot:FILE.png     save the screen
   until:TEXT[:MS]   wait until the screen text contains TEXT (10 s by default)
   settle[:MS]       wait until the screen has been still for MS (50) milliseconds
@@ -108,7 +108,7 @@ impl Link {
                 _ => format!("receive: {e}"),
             })?;
             if n == 0 {
-                return Err("the device closed the connection (is megaLink on? /usr/lib/pupinos/megalink enable)".into());
+                return Err("the device closed the connection (is megaLink on? /usr/lib/pupinos/megalinkctl enable)".into());
             }
             self.reader.push(&buf[..n]);
         }

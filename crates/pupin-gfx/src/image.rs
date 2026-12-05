@@ -125,7 +125,7 @@ mod tests {
     fn screenshots_round_trip_through_png() {
         let mut c = Canvas::new();
         c.fill(10, 10, 20, 20, Rgb(255, 255, 255));
-        let path = std::env::temp_dir().join(format!("pupin-ui-shot-{}.png", std::process::id()));
+        let path = std::env::temp_dir().join(format!("pupin-gfx-shot-{}.png", std::process::id()));
         save_png(&c, &path).unwrap();
         let img = Image::load(&path).unwrap();
         std::fs::remove_file(&path).unwrap();

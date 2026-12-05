@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn the_token_is_made_once_and_kept() {
-        let dir = std::env::temp_dir().join(format!("pupin-ui-token-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pupin-gfx-token-{}", std::process::id()));
         use std::os::unix::fs::PermissionsExt;
         let t = token(&dir).unwrap();
         assert_eq!(t.len(), 32);

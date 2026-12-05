@@ -1,4 +1,4 @@
-//! pupin-ui: the drawing, fonts, themes, widgets and keyboard shared by pupinOS apps on the
+//! pupin-gfx: the drawing, fonts, themes, widgets and keyboard shared by pupinOS apps on the
 //! M5Stack CardputerZero (320x170 RGB565 panel, tca8418 keyboard). MIT licensed.
 
 pub mod bridge;

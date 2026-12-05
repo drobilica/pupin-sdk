@@ -405,7 +405,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "pupin-ui"
+name = "pupin-gfx"
 version = "0.1.0"
 dependencies = [
  "libc",

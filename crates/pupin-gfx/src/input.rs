@@ -439,7 +439,7 @@ mod tests {
 
     #[test]
     fn remote_keys_say_so_and_leave_no_matrix_positions() {
-        let path = std::env::temp_dir().join(format!("pupin-ui-remote-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("pupin-gfx-remote-{}", std::process::id()));
         let mut bytes = Vec::new();
         for (kind, code, value) in [(4u16, 4u16, 0x42i32), (1, 106, 1)] {
             bytes.extend([0u8; 16]);

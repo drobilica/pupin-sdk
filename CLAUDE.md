@@ -1,6 +1,6 @@
 # pupin-sdk
 
-Shared MIT crates for pupinOS software: `pupin-ui` (drawing, fonts, themes, widgets, input),
+Shared MIT crates for pupinOS software: `pupin-gfx` (drawing, fonts, themes, widgets, input),
 `megalink-proto` (device protocol, frame codec), `pupin-engine` (engine host, client and each
 engine's API), the `megalink` command line; later the client core.
 Used by pupinUI and apps through Cargo git dependencies pinned to a `vX.Y.Z` tag; a release is
