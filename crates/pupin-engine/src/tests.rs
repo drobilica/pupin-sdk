@@ -276,3 +276,33 @@ fn the_text_form_round_trips() {
     assert_eq!(api.event(&Event { value: 5, job_done: false }.encode_to_vec()), "changed 5");
     assert_eq!(api.event(&Event { value: 5, job_done: true }.encode_to_vec()), "job done");
 }
+
+#[test]
+fn events_can_be_taken_without_waiting() {
+    let (path, host) = start_test("now", Setup::default());
+    let mut a = Client::at(&path).unwrap();
+    a.watch("test", WAIT).unwrap();
+    assert!(a.events_now().unwrap().is_empty());
+    a.call("test", set(3), true, WAIT).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let events = a.events_now().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(Event::decode(events[0].data.as_slice()).unwrap().value, 3);
+    drop(a);
+    host.join().unwrap();
+}
+
+#[test]
+fn the_power_text_form_round_trips() {
+    use crate::api::power::{self, Battery, Happened, Shutdown, State};
+    let api = crate::api::text("power").unwrap();
+    assert!(!api.needs_control(&api.parse("get").unwrap()));
+    assert!(api.needs_control(&api.parse("off").unwrap()) && api.needs_control(&api.parse("reboot").unwrap()));
+    assert!(api.parse("explode").is_err());
+    let battery = Battery { pct: 14, status: "Discharging".into(), voltage_mv: Some(3612), current_ma: Some(-210), temp_c10: Some(312), cycles: Some(7), supply_online: false };
+    let state = State { battery: Some(battery), low: true, empty: false, shutdown: Shutdown::PowerOff as i32 };
+    assert_eq!(api.reply(&state.encode_to_vec()), "14%, Discharging, 3.61 V, -210 mA, 31.2 C, 7 cycles, LOW, powering off");
+    assert_eq!(api.event(&power::event(Happened::ShutdownFailed("denied".into()))), "shutdown failed: denied");
+    let frozen = Battery { pct: 50, status: "Full".into(), voltage_mv: None, current_ma: None, temp_c10: Some(-5), cycles: None, supply_online: false };
+    assert_eq!(api.reply(&State { battery: Some(frozen), ..State::default() }.encode_to_vec()), "50%, Full, -0.5 C");
+}

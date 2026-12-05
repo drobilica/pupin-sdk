@@ -15,6 +15,7 @@ pub mod test_engine;
 pub use client::{CallError, Client, SOCKET_DIR, engines_in, socket_in, socket_path};
 pub use engine::{Engine, Outcome, Refusal};
 pub use host::Host;
+pub use megalink_proto::{EngineEvent, FailureCode};
 
 #[cfg(test)]
 mod tests;

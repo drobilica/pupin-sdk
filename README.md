@@ -11,7 +11,7 @@ tools that talk to a device. Everything here is MIT licensed, so anything can bu
 | [`pupin-engine`](crates/pupin-engine) | engines: small on-device services that each own one area (power, Wi-Fi, ...) and that every UI, on the device or remote, calls the same way. The host they run in, the client UIs use, and each engine's typed API |
 | [`megalink`](crates/megalink) | command line for a device over USB debugging: `megalink key:right until:">Terminal" shot:screen.png`, `megalink call:test:ping`; `megalink --help` lists the steps and engine APIs |
 
-Coming next: the system engines' APIs (power, display, Wi-Fi, Bluetooth, sound), a client core shared by desktop
+Coming next: the other system engines' APIs (display, Wi-Fi, Bluetooth, sound), a client core shared by desktop
 and phone apps, a desktop viewer and an offline simulator.
 
 ## Use
@@ -20,7 +20,7 @@ Rust, static binaries. Pin a release tag:
 
 ```toml
 [dependencies]
-pupin-ui = { git = "https://github.com/drobilica/pupin-sdk", tag = "v0.4.0" }
+pupin-ui = { git = "https://github.com/drobilica/pupin-sdk", tag = "v0.5.0" }
 ```
 
 ## License
