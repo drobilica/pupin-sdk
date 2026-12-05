@@ -20,11 +20,23 @@ const TAB: u16 = 15;
 const EVENT_SIZE: usize = 24;
 const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
 
+/// The name megaLink gives its virtual keyboard (uinput), so apps can tell remote keys apart.
+pub const REMOTE_KEYBOARD: &str = "megaLink keyboard";
+
+/// Which keyboard a key came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    #[default]
+    Builtin,
+    External,
+    Remote,
+}
+
 struct Dev {
     path: PathBuf,
     file: File,
     buf: Vec<u8>,
-    builtin: bool,
+    source: Source,
 }
 
 /// The built-in keyboard and any other keyboard plugged in or paired, behind one epoll fd.
@@ -35,9 +47,10 @@ pub struct Keyboard {
     shift: bool,
     ctrl: bool,
     alt: bool,
-    held: Option<(u16, Key, Instant)>,
+    held: Option<(u16, Key, Instant, Source)>,
     repeat_at: Option<Instant>,
-    tab: Option<Instant>,
+    tab: Option<(Instant, Source)>,
+    from: Source,
     scan: Option<u8>,
     scans: Vec<u8>,
 }
@@ -47,6 +60,7 @@ pub struct Press {
     pub key: Key,
     /// Made up by the software autorepeat of a held key.
     pub repeat: bool,
+    pub source: Source,
 }
 
 /// Whether a `capabilities/key` bitmap has the letter rows Q-P and A: a keyboard, not a
@@ -69,16 +83,21 @@ pub fn find() -> Vec<PathBuf> {
                 return None;
             }
             let path = PathBuf::from("/dev/input").join(name);
-            Some((!builtin(&path), path))
+            Some((source(&path) != Source::Builtin, path))
         })
         .collect();
     found.sort();
     found.into_iter().map(|(_, p)| p).collect()
 }
 
-fn builtin(path: &std::path::Path) -> bool {
-    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    fs::read_to_string(PathBuf::from("/sys/class/input").join(name).join("device/name")).is_ok_and(|n| n.trim().starts_with("tca8418"))
+fn source(path: &std::path::Path) -> Source {
+    let node = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let name = fs::read_to_string(PathBuf::from("/sys/class/input").join(node).join("device/name")).unwrap_or_default();
+    match name.trim() {
+        n if n.starts_with("tca8418") => Source::Builtin,
+        REMOTE_KEYBOARD => Source::Remote,
+        _ => Source::External,
+    }
 }
 
 fn epoll() -> io::Result<OwnedFd> {
@@ -123,7 +142,7 @@ impl Keyboard {
     }
 
     fn new() -> io::Result<Keyboard> {
-        Ok(Keyboard { epoll: epoll()?, devs: Vec::new(), grabbed: false, shift: false, ctrl: false, alt: false, held: None, repeat_at: None, tab: None, scan: None, scans: Vec::new() })
+        Ok(Keyboard { epoll: epoll()?, devs: Vec::new(), grabbed: false, shift: false, ctrl: false, alt: false, held: None, repeat_at: None, tab: None, from: Source::Builtin, scan: None, scans: Vec::new() })
     }
 
     fn add(&mut self, path: PathBuf) -> io::Result<()> {
@@ -132,8 +151,8 @@ impl Keyboard {
             grab_fd(&file, true)?;
         }
         self.watch(&file)?;
-        let builtin = builtin(&path);
-        self.devs.push(Dev { path, file, buf: Vec::new(), builtin });
+        let source = source(&path);
+        self.devs.push(Dev { path, file, buf: Vec::new(), source });
         Ok(())
     }
 
@@ -168,7 +187,7 @@ impl Keyboard {
     #[cfg(test)]
     fn from_file(file: File) -> Keyboard {
         let mut kb = Keyboard::new().unwrap();
-        kb.devs.push(Dev { path: PathBuf::new(), file, buf: Vec::new(), builtin: true });
+        kb.devs.push(Dev { path: PathBuf::new(), file, buf: Vec::new(), source: Source::Builtin });
         kb
     }
 
@@ -214,7 +233,7 @@ impl Keyboard {
     /// When a held key next repeats or a held Tab locks; the keyboard has no autorepeat of
     /// its own.
     pub fn repeat_at(&self) -> Option<Instant> {
-        let lock = self.tab.map(|t| t + LOCK_HOLD);
+        let lock = self.tab.map(|(t, _)| t + LOCK_HOLD);
         match (self.repeat_at, lock) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -225,7 +244,7 @@ impl Keyboard {
     /// held longer than [`REPEAT_MAX`] stops repeating.
     pub fn read(&mut self, now: Instant) -> Vec<Press> {
         let mut chunk = [0u8; EVENT_SIZE * 16];
-        let mut events: Vec<(bool, Vec<u8>)> = Vec::new();
+        let mut events: Vec<(Source, Vec<u8>)> = Vec::new();
         let before = self.devs.len();
         self.devs.retain_mut(|d| {
             loop {
@@ -236,39 +255,40 @@ impl Keyboard {
                 }
             }
             let whole = d.buf.len() / EVENT_SIZE * EVENT_SIZE;
-            events.push((d.builtin, d.buf.drain(..whole).collect()));
+            events.push((d.source, d.buf.drain(..whole).collect()));
             true
         });
         if self.devs.len() < before {
             self.forget();
         }
         let mut keys = Vec::new();
-        for (builtin, bytes) in &events {
+        for (source, bytes) in &events {
+            self.from = *source;
             for ev in bytes.as_chunks::<EVENT_SIZE>().0 {
                 let kind = u16::from_le_bytes([ev[16], ev[17]]);
                 let code = u16::from_le_bytes([ev[18], ev[19]]);
                 let value = i32::from_le_bytes([ev[20], ev[21], ev[22], ev[23]]);
-                if *builtin {
+                if *source == Source::Builtin {
                     self.note_scan(kind, code, value);
                 }
                 if let Some(key) = self.event(kind, code, value, now) {
-                    keys.push(Press { key, repeat: false });
+                    keys.push(Press { key, repeat: false, source: *source });
                 }
             }
         }
-        if let Some(t) = self.tab
+        if let Some((t, source)) = self.tab
             && now >= t + LOCK_HOLD
         {
             self.tab = None;
-            keys.push(Press { key: Key::Lock, repeat: false });
+            keys.push(Press { key: Key::Lock, repeat: false, source });
         }
-        if let (Some((_, key, since)), Some(at)) = (self.held, self.repeat_at)
+        if let (Some((_, key, since, source)), Some(at)) = (self.held, self.repeat_at)
             && now >= at
         {
             if now >= since + REPEAT_MAX {
                 self.repeat_at = None;
             } else {
-                keys.push(Press { key, repeat: true });
+                keys.push(Press { key, repeat: true, source });
                 self.repeat_at = Some((at + REPEAT_EVERY).max(now));
             }
         }
@@ -297,7 +317,7 @@ impl Keyboard {
         if code == TAB {
             let short = value == 0 && self.tab.is_some();
             if value != 2 {
-                self.tab = (value == 1).then_some(now);
+                self.tab = (value == 1).then_some((now, self.from));
             }
             return short.then_some(Key::Tab);
         }
@@ -310,7 +330,7 @@ impl Keyboard {
         if matches!(code, 42 | 54 | 29 | 97 | 56 | 100) {
             return None;
         }
-        if value == 0 && self.held.is_some_and(|(c, _, _)| c == code) {
+        if value == 0 && self.held.is_some_and(|(c, _, _, _)| c == code) {
             self.held = None;
             self.repeat_at = None;
         }
@@ -322,7 +342,7 @@ impl Keyboard {
             Key::Char(c) if self.alt => Key::Alt(c),
             k => k,
         });
-        self.held = k.map(|k| (code, k, now));
+        self.held = k.map(|k| (code, k, now, self.from));
         self.repeat_at = (k.is_some() && repeats(code)).then(|| now + REPEAT_DELAY);
         k
     }
@@ -408,13 +428,33 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(kb.event(1, 106, 1, t0), Some(Key::Right));
         assert!(kb.read(t0 + Duration::from_millis(100)).is_empty());
-        assert_eq!(kb.read(t0 + REPEAT_DELAY), vec![Press { key: Key::Right, repeat: true }]);
+        assert_eq!(kb.read(t0 + REPEAT_DELAY), vec![Press { key: Key::Right, repeat: true, source: Source::Builtin }]);
         assert!(kb.read(t0 + REPEAT_MAX).is_empty());
         assert_eq!(kb.repeat_at(), None);
         kb.event(1, 106, 0, t0 + REPEAT_MAX);
         kb.event(1, 103, 1, t0 + REPEAT_MAX);
         kb.cancel_repeat();
         assert!(kb.read(t0 + REPEAT_MAX + REPEAT_DELAY).is_empty());
+    }
+
+    #[test]
+    fn remote_keys_say_so_and_leave_no_matrix_positions() {
+        let path = std::env::temp_dir().join(format!("pupin-ui-remote-{}", std::process::id()));
+        let mut bytes = Vec::new();
+        for (kind, code, value) in [(4u16, 4u16, 0x42i32), (1, 106, 1)] {
+            bytes.extend([0u8; 16]);
+            bytes.extend(kind.to_le_bytes());
+            bytes.extend(code.to_le_bytes());
+            bytes.extend(value.to_le_bytes());
+        }
+        fs::write(&path, &bytes).unwrap();
+        let mut kb = Keyboard::new().unwrap();
+        kb.devs.push(Dev { path: PathBuf::new(), file: File::open(&path).unwrap(), buf: Vec::new(), source: Source::Remote });
+        let t0 = Instant::now();
+        assert_eq!(kb.read(t0), vec![Press { key: Key::Right, repeat: false, source: Source::Remote }]);
+        assert!(kb.take_scans().is_empty());
+        assert_eq!(kb.read(t0 + REPEAT_DELAY), vec![Press { key: Key::Right, repeat: true, source: Source::Remote }]);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -431,7 +471,7 @@ mod tests {
         assert_eq!(kb.event(1, TAB, 1, t0), None);
         assert_eq!(kb.repeat_at(), Some(t0 + LOCK_HOLD));
         assert!(kb.read(t0 + LOCK_HOLD / 2).is_empty());
-        assert_eq!(kb.read(t0 + LOCK_HOLD), vec![Press { key: Key::Lock, repeat: false }]);
+        assert_eq!(kb.read(t0 + LOCK_HOLD), vec![Press { key: Key::Lock, repeat: false, source: Source::Builtin }]);
         assert!(kb.read(t0 + LOCK_HOLD * 3).is_empty(), "once per hold");
         kb.event(1, TAB, 0, t0 + LOCK_HOLD * 3);
         kb.event(1, TAB, 1, t0 + LOCK_HOLD * 4);
