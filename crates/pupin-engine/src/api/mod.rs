@@ -4,6 +4,7 @@
 pub mod display;
 pub mod power;
 pub mod test;
+pub mod wifi;
 
 /// The text form of an engine's API, for command lines and logs.
 pub trait TextApi {
@@ -19,12 +20,23 @@ pub trait TextApi {
 
     fn event(&self, data: &[u8]) -> String;
 
+    /// Whether the call goes on after its reply, e.g. a Wi-Fi connect; the command line then
+    /// waits for the event [`finished`](Self::finished) recognises.
+    fn pending(&self, _call: &[u8], _reply: &[u8]) -> bool {
+        false
+    }
+
+    /// The outcome, when `event` ends a pending call.
+    fn finished(&self, _call: &[u8], _event: &[u8]) -> Option<Result<String, String>> {
+        None
+    }
+
     /// One line per call, for `megalink --help`.
     fn usage(&self) -> &'static str;
 }
 
 pub fn all() -> &'static [&'static dyn TextApi] {
-    &[&display::Text, &power::Text, &test::Text]
+    &[&display::Text, &power::Text, &test::Text, &wifi::Text]
 }
 
 pub fn text(engine: &str) -> Option<&'static dyn TextApi> {

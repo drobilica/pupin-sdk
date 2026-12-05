@@ -109,6 +109,14 @@ impl super::TextApi for Text {
         }
     }
 
+    fn pending(&self, call: &[u8], _reply: &[u8]) -> bool {
+        matches!(decode(call), Some(Op::Job(_)))
+    }
+
+    fn finished(&self, _call: &[u8], event: &[u8]) -> Option<Result<String, String>> {
+        Event::decode(event).ok().filter(|e| e.job_done).map(|_| Ok("job done".into()))
+    }
+
     fn usage(&self) -> &'static str {
         "ping | get | set N | job MS"
     }

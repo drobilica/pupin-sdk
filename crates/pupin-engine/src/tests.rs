@@ -319,3 +319,45 @@ fn the_display_text_form_round_trips() {
     let state = State { brightness: 60, screen_off_s: 0, theme: "Console".into(), light: Light::Dim as i32, themes: vec!["Instrument".into(), "Console".into()] };
     assert_eq!(api.reply(&state.encode_to_vec()), "brightness 60%, screen off after never, theme Console, light dim (themes: Instrument, Console)");
 }
+
+#[test]
+fn the_wifi_text_form_round_trips_and_waits_for_jobs() {
+    use crate::api::wifi::{self, Done, Happened, Job, Network, Op, State};
+    let api = crate::api::text("wifi").unwrap();
+    for words in ["get", "refresh"] {
+        assert!(!api.needs_control(&api.parse(words).unwrap()), "{words}");
+    }
+    for words in ["scan", "radio off", "connect home", "forget home", "idle-off 600", "reset"] {
+        assert!(api.needs_control(&api.parse(words).unwrap()), "{words}");
+    }
+    let connect = api.parse(r#"connect "Cafe Free" "pass word 1""#).unwrap();
+    assert!(matches!(wifi::decode(&connect), Some(Op::Connect(c)) if c.ssid == "Cafe Free" && c.password.as_deref() == Some("pass word 1")));
+    assert!(api.parse(r#"connect "Cafe"#).is_err() && api.parse("idle-off soon").is_err() && api.parse("radio maybe").is_err());
+    assert!(wifi::password_ok("12345678", false) && !wifi::password_ok("1234567", false) && !wifi::password_ok(&"x".repeat(64), false));
+    assert!(wifi::password_ok(&"ab".repeat(32), false) && wifi::password_ok("abcde", true) && !wifi::password_ok("abcdef", true));
+
+    let net = |ssid: &str, active| Network { ssid: ssid.into(), signal: 70, secure: true, active, saved: active, ..Network::default() };
+    let state = |job: Job| State {
+        present: true,
+        radio: true,
+        connected: "home".into(),
+        ip: "10.0.0.5".into(),
+        idle_off_s: 1800,
+        job: job as i32,
+        networks: vec![net("home", true), net("Cafe Free", false)],
+        ..State::default()
+    };
+    assert_eq!(api.reply(&state(Job::None).encode_to_vec()), "radio on, connected to home (10.0.0.5), idle-off 1800 s\n* home 70% secure saved\n  Cafe Free 70% secure");
+    assert!(api.pending(&connect, &state(Job::Connecting).encode_to_vec()));
+    assert!(!api.pending(&connect, &state(Job::None).encode_to_vec()));
+    assert!(!api.pending(&api.parse("idle-off 60").unwrap(), &state(Job::Reading).encode_to_vec()));
+    let done = |error: &str| wifi::event(Happened::Done(Done { job: Job::Connecting as i32, ssid: "Cafe Free".into(), error: error.into() }));
+    assert_eq!(api.finished(&connect, &done("")), Some(Ok("connecting Cafe Free done".into())));
+    assert_eq!(api.finished(&connect, &done("wrong password")), Some(Err("connecting Cafe Free failed: wrong password".into())));
+    assert_eq!(api.finished(&connect, &wifi::event(Happened::State(state(Job::None)))), None);
+    let read_done = wifi::event(Happened::Done(Done { job: Job::Reading as i32, ..Done::default() }));
+    assert_eq!(api.finished(&connect, &read_done), None, "another job's Done is not the connect's");
+    assert!(api.finished(&api.parse("get").unwrap(), &done("")).is_some(), "any Done leaves a fresh state for a read");
+    let test = crate::api::text("test").unwrap();
+    assert!(test.pending(&test.parse("job 10").unwrap(), &[]) && !test.pending(&test.parse("get").unwrap(), &[]));
+}

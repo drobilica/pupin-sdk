@@ -4,10 +4,13 @@ use megalink_proto::*;
 use pupin_engine::api::TextApi;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::ops::ControlFlow;
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 const SOCKET: &str = "/run/megalink/megalink.sock";
+/// How long a call that goes on after its reply, such as a Wi-Fi connect, is waited for.
+const PENDING_WAIT: Duration = Duration::from_secs(60);
 const USAGE: &str = "usage: megalink [-s SERIAL | --connect HOST:PORT] STEP...
 
 Reaches the device through USB debugging (adb forward) unless --connect is given.
@@ -121,13 +124,15 @@ impl Link {
         }
     }
 
-    /// Hands each engine event (id 0) to `seen` as it arrives, until `deadline`.
-    fn engine_events(&mut self, deadline: Instant, mut seen: impl FnMut(EngineEvent)) -> Result<(), String> {
+    /// Hands each engine event to `seen` as it arrives, until `deadline` or until `seen` breaks.
+    fn engine_events(&mut self, deadline: Instant, mut seen: impl FnMut(EngineEvent) -> ControlFlow<()>) -> Result<(), String> {
         let mut buf = [0u8; 65536];
         loop {
             while let Some(m) = self.reader.next_message().map_err(|e| e.to_string())? {
-                if let (0, Some(Body::EngineEvent(e))) = (m.id, m.body) {
-                    seen(e);
+                if let (0, Some(Body::EngineEvent(e))) = (m.id, m.body)
+                    && seen(e).is_break()
+                {
+                    return Ok(());
                 }
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -305,13 +310,32 @@ fn step(link: &mut Link, s: &str) -> Result<(), String> {
             let (api, words) = engine_arg(arg, "call:ENGINE:WORDS")?;
             let data = api.parse(words)?;
             let control = api.needs_control(&data);
-            match link.ask(Body::EngineCall(EngineCall { engine: api.engine().into(), data, control }), Duration::from_secs(10))? {
-                Body::EngineReply(r) => {
-                    println!("{}", api.reply(&r.data));
-                    Ok(())
-                }
-                other => Err(describe(&other)),
+            link.done(Body::EngineWatch(EngineWatch { engine: api.engine().into() }), Duration::from_secs(5))?;
+            let reply = match link.ask(Body::EngineCall(EngineCall { engine: api.engine().into(), data: data.clone(), control }), Duration::from_secs(10))? {
+                Body::EngineReply(r) => r.data,
+                other => return Err(describe(&other)),
+            };
+            println!("{}", api.reply(&reply));
+            if !api.pending(&data, &reply) {
+                return Ok(());
             }
+            let mut outcome = Err(format!("no answer from {} within {} s", api.engine(), PENDING_WAIT.as_secs()));
+            link.engine_events(Instant::now() + PENDING_WAIT, |e| {
+                if e.engine != api.engine() {
+                    return ControlFlow::Continue(());
+                }
+                match api.finished(&data, &e.data) {
+                    Some(done) => {
+                        outcome = done;
+                        ControlFlow::Break(())
+                    }
+                    None => {
+                        println!("{}", api.event(&e.data));
+                        ControlFlow::Continue(())
+                    }
+                }
+            })?;
+            outcome.map(|done| println!("{done}"))
         }
         "watch" => {
             let (api, ms_text) = engine_arg(arg, "watch:ENGINE:MS")?;
@@ -321,6 +345,7 @@ fn step(link: &mut Link, s: &str) -> Result<(), String> {
                 if e.engine == api.engine() {
                     println!("{}", api.event(&e.data));
                 }
+                ControlFlow::Continue(())
             })
         }
         _ => Err(format!("unknown step {s:?}")),
