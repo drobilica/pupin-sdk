@@ -361,3 +361,31 @@ fn the_wifi_text_form_round_trips_and_waits_for_jobs() {
     let test = crate::api::text("test").unwrap();
     assert!(test.pending(&test.parse("job 10").unwrap(), &[]) && !test.pending(&test.parse("get").unwrap(), &[]));
 }
+
+#[test]
+fn the_bluetooth_text_form_round_trips_and_waits_for_jobs() {
+    use crate::api::bluetooth::{self, Device, Done, Happened, Job, Op, Prompt, PromptKind, State};
+    let api = crate::api::text("bluetooth").unwrap();
+    assert!(!api.needs_control(&api.parse("get").unwrap()));
+    for words in ["scan", "scan 20", "stop", "radio off", "pair aa:bb:cc:dd:ee:ff", "answer yes", "connect AA:BB:CC:DD:EE:FF", "disconnect AA:BB:CC:DD:EE:FF", "forget AA:BB:CC:DD:EE:FF", "reset"] {
+        assert!(api.needs_control(&api.parse(words).unwrap()), "{words}");
+    }
+    let pair = api.parse("pair aa:bb:cc:dd:ee:ff 1234").unwrap();
+    assert!(matches!(bluetooth::decode(&pair), Some(Op::Pair(p)) if p.address == "AA:BB:CC:DD:EE:FF" && p.code.as_deref() == Some("1234") && !p.confirm));
+    assert!(matches!(bluetooth::decode(&api.parse("pair AA:BB:CC:DD:EE:FF yes").unwrap()), Some(Op::Pair(p)) if p.confirm));
+    assert!(matches!(bluetooth::decode(&api.parse("answer 0000").unwrap()), Some(Op::Answer(a)) if a.accept && a.code == "0000"));
+    assert!(api.parse("scan soon").is_err() && api.parse("radio maybe").is_err());
+
+    let buds = Device { address: "AA:BB:CC:DD:EE:01".into(), name: "Earbuds".into(), paired: true, connected: true, rssi: Some(-50), ..Device::default() };
+    let prompt = Prompt { address: "AA:BB:CC:DD:EE:02".into(), name: "Speaker".into(), kind: PromptKind::Confirm as i32, code: "731904".into() };
+    let state = |job: Job, scanning| State { present: true, radio: true, address: "B8:27:EB:00:00:01".into(), name: "pupin".into(), scanning, job: job as i32, prompt: Some(prompt.clone()), devices: vec![buds.clone()], ..State::default() };
+    assert_eq!(api.reply(&state(Job::None, false).encode_to_vec()), "radio on, pupin B8:27:EB:00:00:01\nSpeaker shows 731904? answer yes or no\n* AA:BB:CC:DD:EE:01 Earbuds paired -50 dBm");
+    assert!(api.pending(&pair, &state(Job::Pairing, false).encode_to_vec()));
+    let scan = api.parse("scan").unwrap();
+    assert!(api.pending(&scan, &state(Job::None, true).encode_to_vec()) && !api.pending(&scan, &state(Job::None, false).encode_to_vec()));
+    let done = |job: Job, address: &str, error: &str| bluetooth::event(Happened::Done(Done { job: job as i32, address: address.into(), error: error.into() }));
+    assert_eq!(api.finished(&pair, &done(Job::Pairing, "AA:BB:CC:DD:EE:FF", "")), Some(Ok("pairing AA:BB:CC:DD:EE:FF done".into())));
+    assert_eq!(api.finished(&pair, &done(Job::Pairing, "AA:BB:CC:DD:EE:FF", "wrong code")), Some(Err("pairing AA:BB:CC:DD:EE:FF failed: wrong code".into())));
+    assert_eq!(api.finished(&pair, &done(Job::Connecting, "AA:BB:CC:DD:EE:FF", "")), None, "another job's Done");
+    assert_eq!(api.finished(&scan, &done(Job::Scanning, "", "")), Some(Ok("scanning done".into())));
+}
