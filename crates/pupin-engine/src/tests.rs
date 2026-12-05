@@ -613,3 +613,24 @@ fn the_subghz_text_form_round_trips_and_waits_for_jobs() {
     assert_eq!(api.finished(&send, &done(Job::Sending, "TX blocked in EU at 915.00 MHz", "")), Some(Err("TX blocked in EU at 915.00 MHz".into())));
     assert_eq!(api.finished(&send, &subghz::event(Happened::Heard(heard))), None);
 }
+
+#[test]
+fn radio_files_rename_and_subghz_settings_have_text_forms() {
+    use crate::api::files::Rename;
+    use crate::api::subghz::{self, Op, Set, Settings, State};
+    for engine in ["ir", "nfc", "subghz"] {
+        let api = crate::api::text(engine).unwrap();
+        let call = api.parse("rename Gate \"Front gate\"").unwrap();
+        assert!(api.needs_control(&call), "{engine}");
+        assert!(api.usage().contains("rename NAME TO") || api.usage().contains("rename REMOTE TO"), "{engine}");
+    }
+    let api = crate::api::text("subghz").unwrap();
+    assert!(matches!(subghz::decode(&api.parse("rename a b").unwrap()), Some(Op::Rename(Rename { name, to })) if name == "a" && to == "b"));
+    assert_eq!(subghz::decode(&api.parse("set region us").unwrap()), Some(Op::Set(Set { region: Some("US".into()), ..Set::default() })));
+    assert_eq!(subghz::decode(&api.parse("set power -10").unwrap()), Some(Op::Set(Set { tx_power: Some(-10), ..Set::default() })));
+    assert_eq!(subghz::decode(&api.parse("set raw on").unwrap()), Some(Op::Set(Set { keep_raw: Some(true), ..Set::default() })));
+    assert!(api.parse("set raw maybe").is_err() && api.parse("set volume 3").is_err() && api.parse("set khz x").is_err());
+    let settings = Settings { region: "EU".into(), khz: 433_920, preset: "AM650".into(), tx_power: 10, keep_raw: false };
+    let idle = State { region: "EU".into(), settings: Some(settings), ..State::default() };
+    assert_eq!(api.reply(&subghz::reply(idle, None)), "idle, region EU\nsettings: 433.92 MHz AM650, +10 dBm, region EU, RAW not kept");
+}

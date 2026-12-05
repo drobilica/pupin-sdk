@@ -1,7 +1,7 @@
 //! The `subghz` engine's API: scan a band and save what is heard, send a saved signal, and the
 //! saved signals. Signals are Flipper `.sub` files, named without the extension.
 
-use super::files::Answer;
+use super::files::{Answer, Put, Rename};
 use prost::{Enumeration, Message, Oneof};
 
 pub const NAME: &str = "subghz";
@@ -12,12 +12,17 @@ pub const SCAN_MAX_SECS: u32 = 600;
 /// The most signals a scan lists; it goes on saving new ones past that.
 pub const HEARD_MAX: usize = 50;
 pub const SEND_MAX_REPEATS: u32 = 20;
+/// The CC1101 setups a scan or a send can use.
+pub const PRESETS: [&str; 4] = ["AM650", "AM270", "FM238", "FM476"];
+/// The transmit powers, in dBm.
+pub const TX_POWERS: [i32; 5] = [-10, 0, 5, 7, 10];
+pub const REGIONS: [&str; 2] = ["EU", "US"];
 /// The text form's limit: `megalink` waits 60 s for a job to end.
 const TEXT_SCAN_MAX_SECS: u32 = 50;
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Call {
-    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7")]
+    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
     pub op: Option<Op>,
 }
 
@@ -37,6 +42,12 @@ pub enum Op {
     Show(Show),
     #[prost(message, tag = "7")]
     Delete(Delete),
+    #[prost(message, tag = "8")]
+    Rename(Rename),
+    #[prost(message, tag = "9")]
+    Put(Put),
+    #[prost(message, tag = "10")]
+    Set(Set),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -67,6 +78,40 @@ pub struct Send {
     pub name: String,
     #[prost(uint32, tag = "2")]
     pub repeats: u32,
+}
+
+/// Changes the settings scans and sends follow; what the call leaves out stays.
+#[derive(Clone, PartialEq, Message)]
+pub struct Set {
+    /// One of [`REGIONS`].
+    #[prost(string, optional, tag = "1")]
+    pub region: Option<String>,
+    /// Where a scan listens when the call gives no channel.
+    #[prost(uint32, optional, tag = "2")]
+    pub khz: Option<u32>,
+    /// One of [`PRESETS`].
+    #[prost(string, optional, tag = "3")]
+    pub preset: Option<String>,
+    /// One of [`TX_POWERS`].
+    #[prost(sint32, optional, tag = "4")]
+    pub tx_power: Option<i32>,
+    /// Scans keep signals nothing decodes, as RAW recordings.
+    #[prost(bool, optional, tag = "5")]
+    pub keep_raw: Option<bool>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Settings {
+    #[prost(string, tag = "1")]
+    pub region: String,
+    #[prost(uint32, tag = "2")]
+    pub khz: u32,
+    #[prost(string, tag = "3")]
+    pub preset: String,
+    #[prost(sint32, tag = "4")]
+    pub tx_power: i32,
+    #[prost(bool, tag = "5")]
+    pub keep_raw: bool,
 }
 
 /// Ends a scan, or a send between repeats.
@@ -148,6 +193,8 @@ pub struct State {
     /// Why the radio does not work, when it does not.
     #[prost(string, tag = "9")]
     pub problem: String,
+    #[prost(message, optional, tag = "10")]
+    pub settings: Option<Settings>,
 }
 
 /// Every reply: the state, and what a `List` or `Show` answers.
@@ -221,6 +268,27 @@ pub fn describe_heard(h: &Heard) -> String {
     format!("{}, {}: {}", words.join(" "), if h.known { "known" } else { "new" }, h.name)
 }
 
+fn set(what: &str, value: &str) -> Result<Set, String> {
+    let mut set = Set::default();
+    match what {
+        "region" => set.region = Some(value.to_uppercase()),
+        "khz" => set.khz = Some(value.parse().map_err(|_| format!("not kHz: {value}"))?),
+        "preset" => set.preset = Some(value.to_uppercase()),
+        "power" => set.tx_power = Some(value.parse().map_err(|_| format!("not dBm: {value}"))?),
+        "raw" => set.keep_raw = Some(match value {
+            "on" => true,
+            "off" => false,
+            _ => return Err(format!("raw on or off, not {value}")),
+        }),
+        _ => return Err(format!("set region, khz, preset, power or raw, not {what}")),
+    }
+    Ok(set)
+}
+
+pub fn describe_settings(s: &Settings) -> String {
+    format!("{} {}, {:+} dBm, region {}, RAW {}", mhz(s.khz), s.preset, s.tx_power, s.region, if s.keep_raw { "kept" } else { "not kept" })
+}
+
 fn describe(s: &State) -> String {
     let mut lines = vec![match s.job() {
         Job::None => format!("idle, region {}", s.region),
@@ -235,6 +303,7 @@ fn describe(s: &State) -> String {
         Job::Sending => format!("sending {}…", s.sending),
     }];
     lines.extend(s.heard.iter().map(|h| format!("  {}", describe_heard(h))));
+    lines.extend(s.settings.as_ref().filter(|_| s.job() == Job::None).map(|set| format!("settings: {}", describe_settings(set))));
     if !s.problem.is_empty() {
         lines.push(s.problem.clone());
     }
@@ -287,6 +356,8 @@ impl super::TextApi for Text {
             ["list"] => Op::List(List {}),
             ["show", name] => Op::Show(Show { name: name.to_string() }),
             ["delete", name] => Op::Delete(Delete { name: name.to_string() }),
+            ["rename", name, to] => Op::Rename(Rename { name: name.to_string(), to: to.to_string() }),
+            ["set", what, value] => Op::Set(set(what, value)?),
             _ => return Err(format!("subghz: {}", self.usage())),
         };
         Ok(call(op))
@@ -334,6 +405,6 @@ impl super::TextApi for Text {
     }
 
     fn usage(&self) -> &'static str {
-        "get | scan [SECS] [KHZ] [fixed] [raw] | send NAME [REPEATS] | stop | list | show NAME | delete NAME"
+        "get | scan [SECS] [KHZ] [fixed] [raw] | send NAME [REPEATS] | stop | list | show NAME | delete NAME | rename NAME TO | set region EU|US | set khz KHZ | set preset NAME | set power DBM | set raw on|off"
     }
 }

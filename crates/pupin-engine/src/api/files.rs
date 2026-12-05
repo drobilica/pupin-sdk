@@ -1,5 +1,5 @@
-//! What the radio engines answer about their saved files: names, a file's text, or the name a
-//! save chose.
+//! The radio engines' saved files: what they answer (names, a file's text, or the name a save
+//! chose), and the calls that rename them or bring one in.
 
 use prost::{Message, Oneof};
 
@@ -13,6 +13,27 @@ pub enum Answer {
     /// The name a save wrote the file under.
     #[prost(string, tag = "4")]
     Saved(String),
+}
+
+/// Renames a saved file; refused when `to` is taken.
+#[derive(Clone, PartialEq, Message)]
+pub struct Rename {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub to: String,
+}
+
+/// Saves a file brought in from elsewhere, refused unless the engine can read it: under `name`,
+/// or the next free name after it unless `replace`. Answers [`Answer::Saved`].
+#[derive(Clone, PartialEq, Message)]
+pub struct Put {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub text: String,
+    #[prost(bool, tag = "3")]
+    pub replace: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]

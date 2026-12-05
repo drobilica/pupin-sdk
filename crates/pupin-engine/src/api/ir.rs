@@ -1,7 +1,7 @@
 //! The `ir` engine's API: learn a remote's button, save it, send it, and the saved remotes.
 //! Remotes are Flipper `.ir` files, named without the extension.
 
-use super::files::Answer;
+use super::files::{Answer, Put, Rename};
 use prost::{Enumeration, Message, Oneof};
 
 pub const NAME: &str = "ir";
@@ -13,7 +13,7 @@ const TEXT_LEARN_MAX_SECS: u32 = 50;
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Call {
-    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
+    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
     pub op: Option<Op>,
 }
 
@@ -35,6 +35,10 @@ pub enum Op {
     Show(Show),
     #[prost(message, tag = "8")]
     Delete(Delete),
+    #[prost(message, tag = "9")]
+    Rename(Rename),
+    #[prost(message, tag = "10")]
+    Put(Put),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -216,6 +220,7 @@ impl super::TextApi for Text {
             ["list"] => Op::List(List {}),
             ["show", name] => Op::Show(Show { name: name.to_string() }),
             ["delete", name] => Op::Delete(Delete { name: name.to_string() }),
+            ["rename", name, to] => Op::Rename(Rename { name: name.to_string(), to: to.to_string() }),
             _ => return Err(format!("ir: {}", self.usage())),
         };
         Ok(call(op))
@@ -254,6 +259,6 @@ impl super::TextApi for Text {
     }
 
     fn usage(&self) -> &'static str {
-        "get | learn [SECS] | save REMOTE BUTTON | send REMOTE BUTTON | stop | list | show REMOTE | delete REMOTE"
+        "get | learn [SECS] | save REMOTE BUTTON | send REMOTE BUTTON | stop | list | show REMOTE | delete REMOTE | rename REMOTE TO"
     }
 }
