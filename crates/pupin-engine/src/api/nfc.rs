@@ -15,7 +15,7 @@ const TEXT_READ_MAX_SECS: u32 = 50;
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Call {
-    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12")]
+    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15")]
     pub op: Option<Op>,
 }
 
@@ -45,6 +45,12 @@ pub enum Op {
     ReadSectors(ReadSectors),
     #[prost(message, tag = "12")]
     Write(Write),
+    #[prost(message, tag = "13")]
+    Figures(Figures),
+    #[prost(message, tag = "14")]
+    NewId(FigureName),
+    #[prost(message, tag = "15")]
+    Restore(FigureName),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -65,6 +71,8 @@ pub struct Read {
     pub secs: u32,
     #[prost(enumeration = "Technology", tag = "2")]
     pub technology: i32,
+    #[prost(bool, tag = "3")]
+    pub amiibo: bool,
 }
 
 /// Saves the last tag read; an empty name lets the engine name it after the tag.
@@ -85,6 +93,10 @@ pub struct Emulate {
     /// When set, emulate this 4- or 7-byte NFC-A UID instead of opening a saved tag.
     #[prost(bytes = "vec", tag = "3")]
     pub uid: Vec<u8>,
+    #[prost(bool, tag = "4")]
+    pub blank: bool,
+    #[prost(bool, tag = "5")]
+    pub rotate: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -172,6 +184,7 @@ pub enum Job {
     Emulating = 2,
     ReadingSectors = 3,
     Writing = 4,
+    BackingUp = 5,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -223,6 +236,8 @@ pub struct State {
     pub problem: String,
     #[prost(message, optional, tag = "5")]
     pub sectors: Option<Sectors>,
+    #[prost(string, tag = "6")]
+    pub backed_up: String,
 }
 
 /// Every reply: the state, and what a `List`, `Show` or `Save` answers.
@@ -234,6 +249,44 @@ pub struct Reply {
     pub answer: Option<Answer>,
     #[prost(message, optional, tag = "5")]
     pub details: Option<TagDetails>,
+    #[prost(message, optional, tag = "6")]
+    pub figures: Option<FigureList>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Figures {
+    #[prost(string, tag = "1")]
+    pub series: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct FigureName {
+    #[prost(string, tag = "1")]
+    pub name: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct FigureList {
+    #[prost(message, repeated, tag = "1")]
+    pub figures: Vec<Figure>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Figure {
+    #[prost(string, tag = "1")]
+    pub path: String,
+    #[prost(string, tag = "2")]
+    pub series: String,
+    #[prost(string, tag = "3")]
+    pub name: String,
+    #[prost(string, tag = "4")]
+    pub kind: String,
+    #[prost(string, tag = "5")]
+    pub uid: String,
+    #[prost(string, tag = "6")]
+    pub id: String,
+    #[prost(bool, tag = "7")]
+    pub can_restore: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -311,7 +364,7 @@ pub fn decode(call: &[u8]) -> Option<Op> {
 }
 
 pub fn needs_control(call: &[u8]) -> bool {
-    !matches!(decode(call), Some(Op::Get(_) | Op::List(_) | Op::Show(_)))
+    !matches!(decode(call), Some(Op::Get(_) | Op::List(_) | Op::Show(_) | Op::Figures(_)))
 }
 
 pub fn event(happened: Happened) -> Vec<u8> {
@@ -319,12 +372,16 @@ pub fn event(happened: Happened) -> Vec<u8> {
 }
 
 pub fn reply(state: State, answer: Option<Answer>) -> Vec<u8> {
-    Reply { state: Some(state), answer, details: None }.encode_to_vec()
+    Reply { state: Some(state), answer, ..Reply::default() }.encode_to_vec()
 }
 
 /// One line: kind, UID, ATQA and SAK, memory, NDEF.
 pub fn details_reply(state: State, answer: Option<Answer>, details: TagDetails) -> Vec<u8> {
-    Reply { state: Some(state), answer, details: Some(details) }.encode_to_vec()
+    Reply { state: Some(state), answer, details: Some(details), ..Reply::default() }.encode_to_vec()
+}
+
+pub fn figure_reply(state: State, figures: Vec<Figure>) -> Vec<u8> {
+    Reply { state: Some(state), figures: Some(FigureList { figures }), ..Reply::default() }.encode_to_vec()
 }
 
 pub fn describe_tag(t: &Tag) -> String {
@@ -344,6 +401,7 @@ fn describe(s: &State) -> String {
         (Job::Reading, _) => "reading…".into(),
         (Job::ReadingSectors, _) => s.sectors.as_ref().map_or_else(|| "reading sectors…".into(), sectors_text),
         (Job::Writing, _) => "waiting to write and verify…".into(),
+        (Job::BackingUp, _) => "waiting for an amiibo…".into(),
         (Job::Emulating, Some(e)) => format!(
             "emulating {}: field {}, {} selects, {} reads, {} writes",
             e.name,
@@ -359,6 +417,9 @@ fn describe(s: &State) -> String {
     }
     if !s.problem.is_empty() {
         lines.push(s.problem.clone());
+    }
+    if !s.backed_up.is_empty() {
+        lines.push(format!("backup: {}", s.backed_up));
     }
     lines.join("\n")
 }
@@ -414,7 +475,7 @@ impl super::TextApi for Text {
     fn parse(&self, text: &str) -> Result<Vec<u8>, String> {
         let w = super::words(text)?;
         let w: Vec<&str> = w.iter().map(String::as_str).collect();
-        let read = |secs, tech: Technology| Op::Read(Read { secs, technology: tech as i32 });
+        let read = |secs, tech: Technology| Op::Read(Read { secs, technology: tech as i32, amiibo: false });
         let op = match w.as_slice() {
             ["get"] => Op::Get(Get {}),
             ["read"] => read(0, Technology::A),
@@ -423,6 +484,22 @@ impl super::TextApi for Text {
                 None => read(secs(s, TEXT_READ_MAX_SECS)?, Technology::A),
             },
             ["read", s, t] => read(secs(s, TEXT_READ_MAX_SECS)?, technology(t).ok_or_else(|| format!("not a, b, f or v: {t}"))?),
+            ["read-amiibo" ] => Op::Read(Read { amiibo: true, ..Read::default() }),
+            ["read-amiibo", s] => Op::Read(Read { amiibo: true, secs: secs(s, TEXT_READ_MAX_SECS)?, ..Read::default() }),
+            ["figures"] => Op::Figures(Figures::default()),
+            ["figures", series] => Op::Figures(Figures { series: (*series).into() }),
+            ["new-id", name] => Op::NewId(FigureName { name: (*name).into() }),
+            ["restore", name] => Op::Restore(FigureName { name: (*name).into() }),
+            ["emulate-figure", name, mode, rest @ ..] if rest.len() <= 1 => {
+                let (blank, rotate) = match *mode {
+                    "saved" => (false, false),
+                    "blank" => (true, false),
+                    "rotate" => (true, true),
+                    _ => return Err("expected saved, blank or rotate".into()),
+                };
+                let secs = rest.first().map(|s| secs(s, EMULATE_MAX_SECS)).transpose()?.unwrap_or(0);
+                Op::Emulate(Emulate { name: (*name).into(), secs, blank, rotate, ..Emulate::default() })
+            }
             ["read-sectors", rest @ ..] if rest.len() <= 2 => Op::ReadSectors(ReadSectors {
                 secs: rest.first().map(|s| secs(s, TEXT_READ_MAX_SECS)).transpose()?.unwrap_or(0),
                 key: rest.get(1).map(|s| classic_key(s).ok_or("expected a 12-digit hex Classic key")).transpose()?,
@@ -440,11 +517,11 @@ impl super::TextApi for Text {
             ["save"] => Op::Save(Save::default()),
             ["save", name] => Op::Save(Save { name: name.to_string() }),
             ["emulate", name] => Op::Emulate(Emulate { name: name.to_string(), ..Emulate::default() }),
-            ["emulate", name, s] => Op::Emulate(Emulate { name: name.to_string(), secs: secs(s, EMULATE_MAX_SECS)?, uid: Vec::new() }),
+            ["emulate", name, s] => Op::Emulate(Emulate { name: name.to_string(), secs: secs(s, EMULATE_MAX_SECS)?, ..Emulate::default() }),
             ["emulate-uid", uid] | ["emulate-uid", uid, _] => {
                 let uid = parse_uid(uid).ok_or("UID must be 4 or 7 hex bytes")?;
                 let secs = w.get(2).map(|s| secs(s, EMULATE_MAX_SECS)).transpose()?.unwrap_or(0);
-                Op::Emulate(Emulate { name: String::new(), secs, uid })
+                Op::Emulate(Emulate { secs, uid, ..Emulate::default() })
             }
             ["stop"] => Op::Stop(Stop {}),
             ["list"] => Op::List(List::default()),
@@ -479,10 +556,11 @@ impl super::TextApi for Text {
 
     fn reply(&self, data: &[u8]) -> String {
         let Ok(r) = Reply::decode(data) else { return "undecodable reply".into() };
-        match (r.answer, r.details) {
-            (Some(answer), _) => super::files::text(answer, "no tags"),
-            (None, Some(details)) => details.tag.as_ref().map(describe_tag).unwrap_or_else(|| "no tag".into()),
-            (None, None) => describe(&r.state.unwrap_or_default()),
+        match (r.answer, r.details, r.figures) {
+            (Some(answer), _, _) => super::files::text(answer, "no tags"),
+            (None, Some(details), _) => details.tag.as_ref().map(describe_tag).unwrap_or_else(|| "no tag".into()),
+            (None, None, Some(list)) => list.figures.iter().map(|f| format!("{} · {} · {}", f.path, f.kind, f.uid)).collect::<Vec<_>>().join("\n"),
+            (None, None, None) => describe(&r.state.unwrap_or_default()),
         }
     }
 
@@ -507,12 +585,13 @@ impl super::TextApi for Text {
     }
 
     fn usage(&self) -> &'static str {
-        "get | read [SECS] [a|b|f|v] | read-sectors [SECS] [KEY] | write url|text|wifi|saved VALUE [SECS] (Wi-Fi password on stdin) | save [NAME] | emulate NAME [SECS] | emulate-uid UID [SECS] | stop | list [tags] | show [NAME] | delete NAME | rename NAME TO | put NAME [replace] < FILE"
+        "get | read [SECS] [a|b|f|v] | read-sectors [SECS] [KEY] | write url|text|wifi|saved VALUE [SECS] (Wi-Fi password on stdin) | save [NAME] | emulate NAME [SECS] | emulate-uid UID [SECS] | read-amiibo [SECS] | figures [SERIES] | emulate-figure NAME saved|blank|rotate [SECS] | new-id NAME | restore NAME | stop | list [tags] | show [NAME] | delete NAME | rename NAME TO | put NAME [replace] < FILE"
     }
 }
 
 fn job_of(op: Option<Op>) -> Option<Job> {
     match op {
+        Some(Op::Read(r)) if r.amiibo => Some(Job::BackingUp),
         Some(Op::Read(_)) => Some(Job::Reading),
         Some(Op::ReadSectors(_)) => Some(Job::ReadingSectors),
         Some(Op::Write(_)) => Some(Job::Writing),

@@ -705,7 +705,7 @@ fn nfc_text_calls_show_the_last_tag_and_parse_a_typed_uid() {
     assert_eq!(decode(&show), Some(Op::Show(Show { name: String::new(), details_only: true })));
     assert!(!text.needs_control(&show));
     let emulate = text.parse(r#"emulate-uid "04 12 34 56 78 9A BC" 5"#).unwrap();
-    assert_eq!(decode(&emulate), Some(Op::Emulate(Emulate { uid: vec![4, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC], secs: 5, name: String::new() })));
+    assert_eq!(decode(&emulate), Some(Op::Emulate(Emulate { uid: vec![4, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC], secs: 5, ..Emulate::default() })));
     assert!(text.needs_control(&emulate));
     assert!(text.parse("emulate-uid 012345").is_err());
     assert!(text.parse("emulate-uid ffffffgf").is_err());
