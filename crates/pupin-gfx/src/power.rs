@@ -13,21 +13,25 @@ pub struct Backlight {
 
 impl Backlight {
     pub fn open() -> Option<Backlight> {
-        let dir = sysfs::class("backlight").into_iter().next()?;
+        Backlight::at(sysfs::class("backlight").into_iter().next()?)
+    }
+
+    /// The backlight whose sysfs folder is `dir`.
+    pub fn at(dir: PathBuf) -> Option<Backlight> {
         let max = sysfs::read(dir.join("max_brightness"))?;
         let original = sysfs::text(dir.join("brightness"));
         Some(Backlight { dir, max, original, applied: None })
     }
 
     /// Percent of full; 0 turns the backlight off. Writes only on a change.
-    pub fn set(&mut self, pct: u8) {
+    pub fn set(&mut self, pct: u8) -> std::io::Result<()> {
         if self.applied == Some(pct) {
-            return;
+            return Ok(());
         }
         let level = if pct == 0 { 0 } else { (u32::from(pct.min(100)) * self.max / 100).max(1) };
-        if fs::write(self.dir.join("brightness"), level.to_string()).is_ok() {
-            self.applied = Some(pct);
-        }
+        fs::write(self.dir.join("brightness"), level.to_string())?;
+        self.applied = Some(pct);
+        Ok(())
     }
 
     /// Another program may have changed it: the next `set` writes again.

@@ -1,6 +1,7 @@
 //! Each engine's API: its messages, which calls need control, and a short text form so the
 //! `megalink` command line can call any engine without knowing it in advance.
 
+pub mod display;
 pub mod power;
 pub mod test;
 
@@ -23,7 +24,7 @@ pub trait TextApi {
 }
 
 pub fn all() -> &'static [&'static dyn TextApi] {
-    &[&power::Text, &test::Text]
+    &[&display::Text, &power::Text, &test::Text]
 }
 
 pub fn text(engine: &str) -> Option<&'static dyn TextApi> {

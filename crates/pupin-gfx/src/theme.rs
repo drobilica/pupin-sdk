@@ -1,6 +1,8 @@
-//! Themes are data: one layout, different colours and focus styles.
+//! Themes are data: one layout, different colours and focus styles. The system theme is the
+//! display engine's choice; pupinUI and the owner's apps draw with nothing else.
 
 use crate::gfx::Rgb;
+use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -91,4 +93,54 @@ pub const THEMES: [Theme; 2] = [
 /// The theme called `name` (case ignored), if there is one.
 pub fn by_name(name: &str) -> Option<usize> {
     THEMES.iter().position(|t| t.name.eq_ignore_ascii_case(name.trim()))
+}
+
+/// Where the display engine keeps its settings; its `theme:` line is the system theme.
+pub const SYSTEM_FILE: &str = "/var/lib/pupin-system/display.conf";
+pub const DEFAULT: &str = "Console";
+
+/// The `theme:` line of a display engine settings file.
+pub fn theme_line(conf: &str) -> Option<&str> {
+    conf.lines().find_map(|l| l.strip_prefix("theme:")).map(str::trim)
+}
+
+fn named(name: Option<&str>) -> &'static Theme {
+    let default = by_name(DEFAULT).unwrap_or(0);
+    &THEMES[name.and_then(by_name).unwrap_or(default)]
+}
+
+fn from_file(file: &Path) -> &'static Theme {
+    let conf = std::fs::read_to_string(file).unwrap_or_default();
+    named(theme_line(&conf))
+}
+
+/// The system theme, read once when an app starts: `$PUPIN_THEME` when it names a theme, else
+/// the display engine's choice, else [`DEFAULT`].
+pub fn system() -> &'static Theme {
+    match std::env::var("PUPIN_THEME").ok().and_then(|name| by_name(&name)) {
+        Some(i) => &THEMES[i],
+        None => from_file(Path::new(SYSTEM_FILE)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_theme_line_names_the_system_theme() {
+        assert_eq!(theme_line("brightness: 60\ntheme:  Instrument \n"), Some("Instrument"));
+        assert_eq!(named(Some("instrument")).name, "Instrument");
+        assert_eq!(named(Some("Neon")).name, DEFAULT, "unknown names fall back");
+        assert_eq!(from_file(Path::new("/nonexistent/display.conf")).name, DEFAULT);
+    }
+
+    #[test]
+    fn the_engine_file_sets_the_theme() {
+        let file = std::env::temp_dir().join(format!("pupin-gfx-display-{}.conf", std::process::id()));
+        std::fs::write(&file, "brightness: 60\ntheme: Instrument\n").unwrap();
+        let theme = from_file(&file).name;
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(theme, "Instrument");
+    }
 }

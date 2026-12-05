@@ -306,3 +306,16 @@ fn the_power_text_form_round_trips() {
     let frozen = Battery { pct: 50, status: "Full".into(), voltage_mv: None, current_ma: None, temp_c10: Some(-5), cycles: None, supply_online: false };
     assert_eq!(api.reply(&State { battery: Some(frozen), ..State::default() }.encode_to_vec()), "50%, Full, -0.5 C");
 }
+
+#[test]
+fn the_display_text_form_round_trips() {
+    use crate::api::display::{Light, State};
+    let api = crate::api::text("display").unwrap();
+    assert!(!api.needs_control(&api.parse("get").unwrap()));
+    for words in ["brightness 40", "screen-off 0", "theme Instrument", "light dim"] {
+        assert!(api.needs_control(&api.parse(words).unwrap()), "{words}");
+    }
+    assert!(api.parse("light blink").is_err() && api.parse("brightness lots").is_err());
+    let state = State { brightness: 60, screen_off_s: 0, theme: "Console".into(), light: Light::Dim as i32, themes: vec!["Instrument".into(), "Console".into()] };
+    assert_eq!(api.reply(&state.encode_to_vec()), "brightness 60%, screen off after never, theme Console, light dim (themes: Instrument, Console)");
+}
