@@ -255,6 +255,7 @@ version = "0.1.0"
 dependencies = [
  "megalink-proto",
  "png",
+ "pupin-engine",
 ]
 
 [[package]]
@@ -392,6 +393,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "pupin-engine"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "megalink-proto",
+ "prost",
 ]
 
 [[package]]

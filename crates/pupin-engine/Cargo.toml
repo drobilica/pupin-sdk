@@ -1,0 +1,15 @@
+[package]
+name = "pupin-engine"
+edition.workspace = true
+version.workspace = true
+repository.workspace = true
+license = "MIT"
+description = "Engines for pupinOS: the runtime every engine uses and the client every UI uses"
+
+[dependencies]
+megalink-proto = { path = "../megalink-proto" }
+prost = { version = "0.14.6", default-features = false, features = ["derive", "std"] }
+libc = "0.2"
+
+[features]
+test-engine = []

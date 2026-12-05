@@ -1,6 +1,7 @@
 //! megalink: drive a pupinOS device from a PC over megaLink. MIT licensed.
 
 use megalink_proto::*;
+use pupin_engine::api::TextApi;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Command, ExitCode};
@@ -26,7 +27,10 @@ steps:
   apps              list installed apps
   start:APP stop    start an app by id, stop the one in front
   mirror:on|off     mirror mode on the device: dimmed, DBG, its own keys locked
-  wake              turn the screen on";
+  wake              turn the screen on
+  engines           list the device's engines
+  call:ENGINE:WORDS call an engine, e.g. call:test:set 5 (megalink --help lists each API)
+  watch:ENGINE:MS   print an engine's events for MS milliseconds";
 
 struct Link {
     stream: TcpStream,
@@ -117,6 +121,29 @@ impl Link {
         }
     }
 
+    /// Hands each engine event (id 0) to `seen` as it arrives, until `deadline`.
+    fn engine_events(&mut self, deadline: Instant, mut seen: impl FnMut(EngineEvent)) -> Result<(), String> {
+        let mut buf = [0u8; 65536];
+        loop {
+            while let Some(m) = self.reader.next_message().map_err(|e| e.to_string())? {
+                if let (0, Some(Body::EngineEvent(e))) = (m.id, m.body) {
+                    seen(e);
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            self.stream.set_read_timeout(Some(left)).ok();
+            match self.stream.read(&mut buf) {
+                Ok(0) => return Err("the device closed the connection".into()),
+                Ok(n) => self.reader.push(&buf[..n]),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Ok(()),
+                Err(e) => return Err(format!("receive: {e}")),
+            }
+        }
+    }
+
     fn key(&mut self, name: &str, action: KeyAction) -> Result<(), String> {
         self.done(Body::Key(Key { name: name.into(), action: action as i32 }), Duration::from_secs(5))
     }
@@ -168,7 +195,9 @@ fn check(s: &str) -> Result<(), String> {
     let need = |ok: bool, what: &str| if ok { Ok(()) } else { Err(format!("{s:?}: {what}")) };
     match cmd {
         "key" | "down" | "up" | "start" => need(!arg.is_empty(), "needs a value"),
-        "type" | "text" | "state" | "apps" | "stop" | "wake" => Ok(()),
+        "type" | "text" | "state" | "apps" | "stop" | "wake" | "engines" => Ok(()),
+        "call" => engine_arg(arg, "call:ENGINE:WORDS").and_then(|(api, words)| api.parse(words)).map(drop).map_err(|e| format!("{s:?}: {e}")),
+        "watch" => engine_arg(arg, "watch:ENGINE:MS").and_then(|(_, t)| ms(t)).map(drop).map_err(|e| format!("{s:?}: {e}")),
         "long" => need(arg.rsplit_once(':').is_some_and(|(_, t)| t.parse::<u64>().is_ok()), "long:NAME:MS"),
         "shot" => need(!arg.is_empty(), "shot:FILE.png"),
         "until" => until_arg(arg).map(|_| ()),
@@ -177,6 +206,13 @@ fn check(s: &str) -> Result<(), String> {
         "mirror" => need(arg == "on" || arg == "off", "mirror:on or mirror:off"),
         _ => Err(format!("unknown step {s:?}")),
     }
+}
+
+/// `ENGINE:REST` as the engine's text API and the rest.
+fn engine_arg<'a>(arg: &'a str, form: &str) -> Result<(&'static dyn TextApi, &'a str), String> {
+    let (engine, rest) = arg.split_once(':').ok_or(form)?;
+    let api = pupin_engine::api::text(engine).ok_or_else(|| format!("no API known for engine {engine:?}"))?;
+    Ok((api, rest))
 }
 
 fn ms(s: &str) -> Result<Duration, String> {
@@ -258,6 +294,35 @@ fn step(link: &mut Link, s: &str) -> Result<(), String> {
             _ => Err("mirror:on or mirror:off".into()),
         },
         "wake" => link.done(Body::Wake(Wake {}), Duration::from_secs(5)),
+        "engines" => match link.ask(Body::EnginesPull(EnginesPull {}), Duration::from_secs(5))? {
+            Body::Engines(e) => {
+                e.names.iter().for_each(|n| println!("{n}"));
+                Ok(())
+            }
+            other => Err(describe(&other)),
+        },
+        "call" => {
+            let (api, words) = engine_arg(arg, "call:ENGINE:WORDS")?;
+            let data = api.parse(words)?;
+            let control = api.needs_control(&data);
+            match link.ask(Body::EngineCall(EngineCall { engine: api.engine().into(), data, control }), Duration::from_secs(10))? {
+                Body::EngineReply(r) => {
+                    println!("{}", api.reply(&r.data));
+                    Ok(())
+                }
+                other => Err(describe(&other)),
+            }
+        }
+        "watch" => {
+            let (api, ms_text) = engine_arg(arg, "watch:ENGINE:MS")?;
+            let until = Instant::now() + ms(ms_text)?;
+            link.done(Body::EngineWatch(EngineWatch { engine: api.engine().into() }), Duration::from_secs(5))?;
+            link.engine_events(until, |e| {
+                if e.engine == api.engine() {
+                    println!("{}", api.event(&e.data));
+                }
+            })
+        }
         _ => Err(format!("unknown step {s:?}")),
     }
 }
@@ -276,7 +341,10 @@ fn main() -> ExitCode {
                 connect = args.next();
             }
             "-h" | "--help" => {
-                println!("{USAGE}");
+                println!("{USAGE}\n\nengine APIs:");
+                for api in pupin_engine::api::all() {
+                    println!("  {:<17} {}", api.engine(), api.usage());
+                }
                 return ExitCode::SUCCESS;
             }
             _ => break,

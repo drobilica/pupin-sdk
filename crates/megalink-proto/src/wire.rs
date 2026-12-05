@@ -16,7 +16,7 @@ pub struct Envelope {
     pub id: u32,
     #[prost(
         oneof = "Body",
-        tags = "10, 11, 12, 13, 20, 30, 31, 40, 41, 50, 51, 60, 61, 62, 63, 70, 71, 72, 73"
+        tags = "10, 11, 12, 13, 20, 30, 31, 40, 41, 50, 51, 60, 61, 62, 63, 70, 71, 72, 73, 80, 81, 82, 83, 84, 85"
     )]
     pub body: Option<Body>,
 }
@@ -61,6 +61,18 @@ pub enum Body {
     Mirror(Mirror),
     #[prost(message, tag = "73")]
     Wake(Wake),
+    #[prost(message, tag = "80")]
+    EngineCall(EngineCall),
+    #[prost(message, tag = "81")]
+    EngineReply(EngineReply),
+    #[prost(message, tag = "82")]
+    EngineWatch(EngineWatch),
+    #[prost(message, tag = "83")]
+    EngineEvent(EngineEvent),
+    #[prost(message, tag = "84")]
+    EnginesPull(EnginesPull),
+    #[prost(message, tag = "85")]
+    Engines(Engines),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -222,6 +234,48 @@ pub struct State {
     pub locked: bool,
     #[prost(bool, tag = "4")]
     pub mirror: bool,
+}
+
+/// A call to an engine; `data` is the engine's own message from its API. `control` asks to
+/// be the engine's controlling client, which calls that change something need.
+#[derive(Clone, PartialEq, Message)]
+pub struct EngineCall {
+    #[prost(string, tag = "1")]
+    pub engine: String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub data: Vec<u8>,
+    #[prost(bool, tag = "3")]
+    pub control: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct EngineReply {
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: Vec<u8>,
+}
+
+/// Asks for the engine's events; they arrive as `EngineEvent` with id 0.
+#[derive(Clone, PartialEq, Message)]
+pub struct EngineWatch {
+    #[prost(string, tag = "1")]
+    pub engine: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct EngineEvent {
+    #[prost(string, tag = "1")]
+    pub engine: String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct EnginesPull {}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Engines {
+    #[prost(string, repeated, tag = "1")]
+    pub names: Vec<String>,
 }
 
 /// Turns the screen on and restarts its idle timer, as a key press would, without the key.

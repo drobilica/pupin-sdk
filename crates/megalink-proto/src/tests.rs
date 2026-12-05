@@ -214,3 +214,21 @@ fn bench_codec() {
     let delta = t.elapsed() / n;
     println!("keyframe: {key:?} encode+decode, {bytes} B; 62-row change: {delta:?}, {small} B");
 }
+
+#[test]
+fn engine_messages_round_trip() {
+    let bodies = [
+        Body::EngineCall(EngineCall { engine: "power".into(), data: vec![1, 2, 3], control: true }),
+        Body::EngineReply(EngineReply { data: vec![4] }),
+        Body::EngineWatch(EngineWatch { engine: "power".into() }),
+        Body::EngineEvent(EngineEvent { engine: "power".into(), data: vec![5, 6] }),
+        Body::EnginesPull(EnginesPull {}),
+        Body::Engines(Engines { names: vec!["power".into(), "wifi".into()] }),
+    ];
+    for (id, body) in bodies.into_iter().enumerate() {
+        let sent = Envelope::new(id as u32, body);
+        let mut r = Reader::new();
+        r.push(&sent.to_wire().unwrap());
+        assert_eq!(r.next_message().unwrap(), Some(sent));
+    }
+}

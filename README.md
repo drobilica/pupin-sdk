@@ -8,10 +8,10 @@ tools that talk to a device. Everything here is MIT licensed, so anything can bu
 |---|---|
 | [`pupin-ui`](crates/pupin-ui) | drawing, Spleen fonts, themes, widgets and keyboard input for the 320x170 RGB565 panel of the M5Stack CardputerZero; a desktop simulator window (feature `sim`) |
 | [`megalink-proto`](crates/megalink-proto) | the protocol between a device and its clients: length-prefixed protobuf messages (keys, frames, screen text, apps, state) and the frame codec (changed rows, XOR with the previous frame, LZ4); no I/O |
-| [`megalink`](crates/megalink) | command line for a device over USB debugging: `megalink key:right until:">Terminal" shot:screen.png`; `megalink --help` lists the steps |
+| [`pupin-engine`](crates/pupin-engine) | engines: small on-device services that each own one area (power, Wi-Fi, ...) and that every UI, on the device or remote, calls the same way. The host they run in, the client UIs use, and each engine's typed API |
+| [`megalink`](crates/megalink) | command line for a device over USB debugging: `megalink key:right until:">Terminal" shot:screen.png`, `megalink call:test:ping`; `megalink --help` lists the steps and engine APIs |
 
-
-Coming next: engine APIs (Wi-Fi, Bluetooth, sound, power, …), a client core shared by desktop
+Coming next: the system engines' APIs (power, display, Wi-Fi, Bluetooth, sound), a client core shared by desktop
 and phone apps, a desktop viewer and an offline simulator.
 
 ## Use
@@ -20,7 +20,7 @@ Rust, static binaries. Pin a release tag:
 
 ```toml
 [dependencies]
-pupin-ui = { git = "https://github.com/drobilica/pupin-sdk", tag = "v0.1.0" }
+pupin-ui = { git = "https://github.com/drobilica/pupin-sdk", tag = "v0.4.0" }
 ```
 
 ## License

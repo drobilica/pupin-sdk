@@ -1,0 +1,278 @@
+use crate::api::test::{self, Event, Get, Job, Op, Ping, Reply, Set};
+use crate::test_engine::TestEngine;
+use crate::{CallError, Client, Engine, Host, Outcome, Refusal};
+use megalink_proto::FailureCode;
+use prost::Message;
+use std::io::Read;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const WAIT: Duration = Duration::from_secs(3);
+const NOBODY: u32 = u32::MAX;
+
+struct Setup {
+    grace: Duration,
+    device_uid: u32,
+    control_idle: Duration,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Setup { grace: Duration::from_millis(300), device_uid: NOBODY, control_idle: Duration::from_secs(30) }
+    }
+}
+
+fn start(tag: &str, setup: Setup, engine: Box<dyn Engine + Send>) -> (PathBuf, JoinHandle<()>) {
+    let dir = std::env::temp_dir().join(format!("pupin-engine-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("test.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut host = Host::new();
+        host.set_device_uid(setup.device_uid);
+        host.set_control_idle(setup.control_idle);
+        host.exit_when_idle(setup.grace);
+        host.serve(listener, engine).unwrap();
+        host.run().unwrap();
+    });
+    (path, handle)
+}
+
+fn start_test(tag: &str, setup: Setup) -> (PathBuf, JoinHandle<()>) {
+    start(tag, setup, Box::new(TestEngine::default()))
+}
+
+fn value(reply: &[u8]) -> u32 {
+    Reply::decode(reply).unwrap().value
+}
+
+fn ping() -> Vec<u8> {
+    test::call(Op::Ping(Ping {}))
+}
+
+fn get() -> Vec<u8> {
+    test::call(Op::Get(Get {}))
+}
+
+fn set(v: u32) -> Vec<u8> {
+    test::call(Op::Set(Set { value: v }))
+}
+
+fn job(ms: u32) -> Vec<u8> {
+    test::call(Op::Job(Job { ms }))
+}
+
+fn refused(result: Result<Vec<u8>, CallError>) -> FailureCode {
+    match result {
+        Err(CallError::Refused(code, _)) => code,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn calls_control_and_events() {
+    let (path, host) = start_test("calls", Setup::default());
+    let mut a = Client::at(&path).unwrap();
+    let mut b = Client::at(&path).unwrap();
+    b.watch("test", WAIT).unwrap();
+
+    let pong = a.call("test", ping(), false, WAIT).unwrap();
+    assert_eq!(Reply::decode(pong.as_slice()).unwrap().pong, "pong");
+    assert_eq!(value(&a.call("test", set(7), true, WAIT).unwrap()), 7);
+
+    let event = b.next_event(WAIT).unwrap().expect("watchers hear about changes");
+    assert_eq!(Event::decode(event.data.as_slice()).unwrap().value, 7);
+
+    assert_eq!(refused(b.call("test", set(9), true, WAIT)), FailureCode::Busy, "a second client must not take control");
+    assert_eq!(value(&b.call("test", get(), false, WAIT).unwrap()), 7, "reading needs no control");
+    assert_eq!(refused(a.call("radio", ping(), false, WAIT)), FailureCode::NotFound, "calls must name the engine on this socket");
+
+    drop(a);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(value(&b.call("test", set(9), true, WAIT).unwrap()), 9, "control is free once its holder left");
+    drop(b);
+    host.join().unwrap();
+}
+
+#[test]
+fn a_call_that_changes_something_needs_the_control_flag() {
+    let (path, host) = start_test("flag", Setup::default());
+    let mut a = Client::at(&path).unwrap();
+    let mut b = Client::at(&path).unwrap();
+    a.call("test", set(1), true, WAIT).unwrap();
+    assert_eq!(refused(b.call("test", set(2), false, WAIT)), FailureCode::BadRequest);
+    assert_eq!(value(&a.call("test", get(), false, WAIT).unwrap()), 1);
+    drop((a, b));
+    host.join().unwrap();
+}
+
+#[test]
+fn the_device_ui_always_takes_control() {
+    // SAFETY: getuid cannot fail.
+    let me = unsafe { libc::getuid() };
+    let (path, host) = start_test("device", Setup { device_uid: me, ..Setup::default() });
+    let mut a = Client::at(&path).unwrap();
+    let mut b = Client::at(&path).unwrap();
+    a.call("test", set(1), true, WAIT).unwrap();
+    assert_eq!(value(&b.call("test", set(2), true, WAIT).unwrap()), 2);
+    drop((a, b));
+    host.join().unwrap();
+}
+
+#[test]
+fn control_expires_when_its_holder_goes_quiet() {
+    let (path, host) = start_test("expiry", Setup { control_idle: Duration::from_millis(150), ..Setup::default() });
+    let mut a = Client::at(&path).unwrap();
+    let mut b = Client::at(&path).unwrap();
+    a.call("test", set(1), true, WAIT).unwrap();
+    assert_eq!(refused(b.call("test", set(2), true, WAIT)), FailureCode::Busy);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(value(&b.call("test", set(2), true, WAIT).unwrap()), 2);
+    assert_eq!(refused(a.call("test", set(3), true, WAIT)), FailureCode::Busy, "the old holder lost it");
+    drop((a, b));
+    host.join().unwrap();
+}
+
+#[test]
+fn the_host_exits_after_the_idle_grace() {
+    let (path, host) = start_test("idle", Setup { grace: Duration::from_millis(200), ..Setup::default() });
+    let mut a = Client::at(&path).unwrap();
+    a.call("test", ping(), false, WAIT).unwrap();
+    let left = Instant::now();
+    drop(a);
+    host.join().unwrap();
+    assert!(left.elapsed() >= Duration::from_millis(150), "not before the grace: {:?}", left.elapsed());
+}
+
+/// The test engine, counting how often the host wakes it.
+struct Counted {
+    inner: TestEngine,
+    ready_calls: Arc<AtomicUsize>,
+}
+
+impl Engine for Counted {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn needs_control(&self, call: &[u8]) -> bool {
+        self.inner.needs_control(call)
+    }
+
+    fn handle(&mut self, call: &[u8], now: Instant) -> Result<Outcome, Refusal> {
+        self.inner.handle(call, now)
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.inner.deadline()
+    }
+
+    fn ready(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        self.ready_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.ready(now)
+    }
+
+    fn busy(&self) -> bool {
+        self.inner.busy()
+    }
+}
+
+#[test]
+fn a_running_job_keeps_the_host_up_without_spinning() {
+    let ready_calls = Arc::new(AtomicUsize::new(0));
+    let engine = Counted { inner: TestEngine::default(), ready_calls: ready_calls.clone() };
+    let (path, host) = start("busy", Setup { grace: Duration::from_millis(50), ..Setup::default() }, Box::new(engine));
+    let mut a = Client::at(&path).unwrap();
+    a.call("test", job(400), true, WAIT).unwrap();
+    let started = Instant::now();
+    drop(a);
+    host.join().unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(400), "exited during the job: {:?}", started.elapsed());
+    assert!(ready_calls.load(Ordering::SeqCst) <= 3, "woke {} times for one deadline", ready_calls.load(Ordering::SeqCst));
+}
+
+#[test]
+fn watchers_hear_when_a_job_finishes() {
+    let (path, host) = start_test("job", Setup::default());
+    let mut a = Client::at(&path).unwrap();
+    a.watch("test", WAIT).unwrap();
+    a.call("test", job(50), true, WAIT).unwrap();
+    let event = a.next_event(WAIT).unwrap().expect("the job ends");
+    assert!(Event::decode(event.data.as_slice()).unwrap().job_done);
+    drop(a);
+    host.join().unwrap();
+}
+
+/// An engine whose events come from its own fd, which it opens only while watched.
+struct Piped {
+    source: UnixStream,
+    watched: Arc<AtomicBool>,
+}
+
+impl Engine for Piped {
+    fn name(&self) -> &'static str {
+        "piped"
+    }
+
+    fn needs_control(&self, _: &[u8]) -> bool {
+        false
+    }
+
+    fn handle(&mut self, _: &[u8], _: Instant) -> Result<Outcome, Refusal> {
+        Ok(Outcome::default())
+    }
+
+    fn fds(&self) -> Vec<RawFd> {
+        vec![self.source.as_raw_fd()]
+    }
+
+    fn watched(&mut self, anyone: bool) {
+        self.watched.store(anyone, Ordering::SeqCst);
+    }
+
+    fn ready(&mut self, _: Instant) -> Vec<Vec<u8>> {
+        let mut buf = [0u8; 64];
+        match self.source.read(&mut buf) {
+            Ok(n) if n > 0 => vec![buf[..n].to_vec()],
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[test]
+fn engine_fds_feed_watchers_and_watching_is_reported() {
+    let (source, mut feed) = UnixStream::pair().unwrap();
+    source.set_nonblocking(true).unwrap();
+    let watched = Arc::new(AtomicBool::new(false));
+    let engine = Piped { source, watched: watched.clone() };
+    let (path, host) = start("fds", Setup::default(), Box::new(engine));
+
+    let mut a = Client::at(&path).unwrap();
+    a.watch("piped", WAIT).unwrap();
+    assert!(watched.load(Ordering::SeqCst));
+    std::io::Write::write_all(&mut feed, b"plugged").unwrap();
+    assert_eq!(a.next_event(WAIT).unwrap().expect("an event from the fd").data, b"plugged");
+
+    drop(a);
+    host.join().unwrap();
+    assert!(!watched.load(Ordering::SeqCst), "the last watcher left");
+}
+
+#[test]
+fn the_text_form_round_trips() {
+    let api = crate::api::text("test").unwrap();
+    let data = api.parse("set 5").unwrap();
+    assert_eq!(data, set(5));
+    assert!(api.needs_control(&data));
+    assert!(!api.needs_control(&api.parse("ping").unwrap()));
+    assert!(api.parse("set x").is_err() && api.parse("dance").is_err());
+    assert_eq!(api.reply(&Reply { pong: String::new(), value: 5 }.encode_to_vec()), "value 5");
+    assert_eq!(api.event(&Event { value: 5, job_done: false }.encode_to_vec()), "changed 5");
+    assert_eq!(api.event(&Event { value: 5, job_done: true }.encode_to_vec()), "job done");
+}
