@@ -14,6 +14,8 @@ pub mod ui;
 pub mod fb;
 #[cfg(target_os = "linux")]
 pub mod input;
+#[cfg(target_os = "linux")]
+pub mod screen_text;
 pub mod power;
 
 #[cfg(feature = "sim")]
