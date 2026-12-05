@@ -8,6 +8,7 @@ pub mod ir;
 pub mod nfc;
 pub mod power;
 pub mod sound;
+pub mod subghz;
 pub mod test;
 pub mod wifi;
 
@@ -41,7 +42,7 @@ pub trait TextApi {
 }
 
 pub fn all() -> &'static [&'static dyn TextApi] {
-    &[&bluetooth::Text, &display::Text, &ir::Text, &nfc::Text, &power::Text, &sound::Text, &test::Text, &wifi::Text]
+    &[&bluetooth::Text, &display::Text, &ir::Text, &nfc::Text, &power::Text, &sound::Text, &subghz::Text, &test::Text, &wifi::Text]
 }
 
 pub fn text(engine: &str) -> Option<&'static dyn TextApi> {

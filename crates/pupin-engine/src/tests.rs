@@ -500,3 +500,37 @@ fn the_nfc_text_form_round_trips_and_waits_for_reads_only() {
     assert_eq!(api.finished(&read, &done(Job::Emulating, "", "")), None);
     assert_eq!(api.event(&done(Job::Emulating, "", "card: 5 reads")), "card: 5 reads");
 }
+
+#[test]
+fn the_subghz_text_form_round_trips_and_waits_for_jobs() {
+    use crate::api::subghz::{self, Done, Happened, Heard, Job, Op, State};
+    let api = crate::api::text("subghz").unwrap();
+    for words in ["get", "list", "show garage"] {
+        assert!(!api.needs_control(&api.parse(words).unwrap()), "{words}");
+    }
+    for words in ["scan", "scan 20", "scan 20 868350 fixed raw", "send garage", "send garage 5", "stop", "delete garage"] {
+        assert!(api.needs_control(&api.parse(words).unwrap()), "{words}");
+    }
+    assert!(matches!(subghz::decode(&api.parse("scan raw 20 868350").unwrap()), Some(Op::Scan(s)) if s.secs == 20 && s.khz == 868_350 && s.keep_raw && !s.fixed));
+    assert!(matches!(subghz::decode(&api.parse("scan").unwrap()), Some(Op::Scan(s)) if s == subghz::Scan::default()));
+    assert!(api.parse("scan 51").is_err() && api.parse("scan 10 20 30").is_err() && api.parse("send garage 21").is_err());
+
+    let heard = Heard { name: "scan1203-01-princeton".into(), proto: "Princeton".into(), key: "0x123456".into(), khz: 433_920, preset: "AM650".into(), dbm: Some(-61), known: false, count: 2 };
+    let state = |job: Job| State { job: job as i32, khz: 433_920, preset: "AM650".into(), sweep: true, secs_left: 12, heard: vec![heard.clone()], region: "EU".into(), ..State::default() };
+    assert_eq!(
+        api.reply(&subghz::reply(state(Job::Scanning), None)),
+        "scanning 433.92 MHz AM650 (sweep), 12 s left, 1 heard\n  Princeton 0x123456 433.92 MHz AM650 -61 dBm ×2, new: scan1203-01-princeton"
+    );
+    assert!(api.reply(&subghz::reply(state(Job::None), None)).starts_with("idle, region EU\n"));
+    assert_eq!(api.event(&subghz::event(Happened::Heard(Heard { dbm: None, count: 1, known: true, ..heard.clone() }))), "heard Princeton 0x123456 433.92 MHz AM650, known: scan1203-01-princeton");
+
+    let scan = api.parse("scan 20").unwrap();
+    assert!(api.pending(&scan, &subghz::reply(state(Job::Scanning), None)) && !api.pending(&scan, &subghz::reply(state(Job::Sending), None)));
+    let send = api.parse("send garage").unwrap();
+    assert!(api.pending(&send, &subghz::reply(state(Job::Sending), None)));
+    let done = |job: Job, error: &str, summary: &str| subghz::event(Happened::Done(Done { job: job as i32, error: error.into(), summary: summary.into() }));
+    assert_eq!(api.finished(&scan, &done(Job::Scanning, "", "2 new, 1 known")), Some(Ok("2 new, 1 known".into())));
+    assert_eq!(api.finished(&scan, &done(Job::Sending, "", "sent")), None);
+    assert_eq!(api.finished(&send, &done(Job::Sending, "TX blocked in EU at 915.00 MHz", "")), Some(Err("TX blocked in EU at 915.00 MHz".into())));
+    assert_eq!(api.finished(&send, &subghz::event(Happened::Heard(heard))), None);
+}
