@@ -49,6 +49,7 @@ pub struct Keyboard {
     alt: bool,
     held: Option<(u16, Key, Instant, Source)>,
     repeat_at: Option<Instant>,
+    repeat_actions: bool,
     tab: Option<(Instant, Source)>,
     from: Source,
     scan: Option<u8>,
@@ -142,7 +143,7 @@ impl Keyboard {
     }
 
     fn new() -> io::Result<Keyboard> {
-        Ok(Keyboard { epoll: epoll()?, devs: Vec::new(), grabbed: false, shift: false, ctrl: false, alt: false, held: None, repeat_at: None, tab: None, from: Source::Builtin, scan: None, scans: Vec::new() })
+        Ok(Keyboard { epoll: epoll()?, devs: Vec::new(), grabbed: false, shift: false, ctrl: false, alt: false, held: None, repeat_at: None, repeat_actions: false, tab: None, from: Source::Builtin, scan: None, scans: Vec::new() })
     }
 
     fn add(&mut self, path: PathBuf) -> io::Result<()> {
@@ -228,6 +229,14 @@ impl Keyboard {
         self.shift = false;
         self.ctrl = false;
         self.alt = false;
+    }
+
+    /// Enables repeat for Enter and the number keys used as soft keys.
+    pub fn repeat_actions(&mut self, enabled: bool) {
+        self.repeat_actions = enabled;
+        if !enabled && self.held.is_some_and(|(_, key, _, _)| action_key(key)) {
+            self.repeat_at = None;
+        }
     }
 
     /// When a held key next repeats or a held Tab locks; the keyboard has no autorepeat of
@@ -343,7 +352,7 @@ impl Keyboard {
             k => k,
         });
         self.held = k.map(|k| (code, k, now, self.from));
-        self.repeat_at = (k.is_some() && repeats(code)).then(|| now + REPEAT_DELAY);
+        self.repeat_at = k.filter(|&key| repeats(code) || (self.repeat_actions && action_key(key))).map(|_| now + REPEAT_DELAY);
         k
     }
 }
@@ -352,6 +361,10 @@ impl AsRawFd for Keyboard {
     fn as_raw_fd(&self) -> RawFd {
         self.epoll.as_raw_fd()
     }
+}
+
+fn action_key(key: Key) -> bool {
+    matches!(key, Key::Enter | Key::Char('4'..='8'))
 }
 
 fn repeats(code: u16) -> bool {
@@ -435,6 +448,21 @@ mod tests {
         kb.event(1, 103, 1, t0 + REPEAT_MAX);
         kb.cancel_repeat();
         assert!(kb.read(t0 + REPEAT_MAX + REPEAT_DELAY).is_empty());
+    }
+
+    #[test]
+    fn enter_and_softkeys_only_repeat_when_enabled() {
+        let mut kb = Keyboard::new().unwrap();
+        let t0 = Instant::now();
+        for (code, key) in [(28, Key::Enter), (9, Key::Char('8'))] {
+            assert_eq!(kb.event(1, code, 1, t0), Some(key));
+            assert_eq!(kb.repeat_at(), None);
+            kb.repeat_actions(true);
+            kb.event(1, code, 1, t0);
+            assert_eq!(kb.read(t0 + REPEAT_DELAY), vec![Press { key, repeat: true, source: Source::Builtin }]);
+            kb.repeat_actions(false);
+            assert_eq!(kb.repeat_at(), None);
+        }
     }
 
     #[test]
