@@ -389,3 +389,24 @@ fn the_bluetooth_text_form_round_trips_and_waits_for_jobs() {
     assert_eq!(api.finished(&pair, &done(Job::Connecting, "AA:BB:CC:DD:EE:FF", "")), None, "another job's Done");
     assert_eq!(api.finished(&scan, &done(Job::Scanning, "", "")), Some(Ok("scanning done".into())));
 }
+
+#[test]
+fn the_sound_text_form_round_trips_and_waits_for_jobs() {
+    use crate::api::sound::{self, Done, Happened, Mute, Op, State};
+    let api = crate::api::text("sound").unwrap();
+    assert!(!api.needs_control(&api.parse("get").unwrap()));
+    for words in ["volume 40", "up", "down", "mute", "mute on", "mute off"] {
+        assert!(api.needs_control(&api.parse(words).unwrap()), "{words}");
+    }
+    assert!(matches!(sound::decode(&api.parse("mute").unwrap()), Some(Op::SetMute(m)) if m.mode() == Mute::Toggle));
+    assert!(api.parse("volume 101").is_err() && api.parse("volume loud").is_err() && api.parse("louder").is_err());
+    let state = State { available: true, volume: 40, muted: true, output: "Built-in Audio Stereo".into(), ..State::default() };
+    assert_eq!(api.reply(&state.encode_to_vec()), "volume 40%, muted, output Built-in Audio Stereo");
+    assert_eq!(api.reply(&State { problem: "no PipeWire".into(), ..State::default() }.encode_to_vec()), "no sound output: no PipeWire");
+    let up = api.parse("up").unwrap();
+    assert!(api.pending(&up, &State { busy: true, ..state.clone() }.encode_to_vec()) && !api.pending(&up, &state.encode_to_vec()));
+    let done = |error: &str| sound::event(Happened::Done(Done { error: error.into() }));
+    assert_eq!(api.finished(&up, &done("")), Some(Ok("done".into())));
+    assert_eq!(api.finished(&up, &done("no answer")), Some(Err("failed: no answer".into())));
+    assert_eq!(api.finished(&up, &sound::event(Happened::State(state))), None);
+}
