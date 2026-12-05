@@ -634,3 +634,21 @@ fn radio_files_rename_and_subghz_settings_have_text_forms() {
     let idle = State { region: "EU".into(), settings: Some(settings), ..State::default() };
     assert_eq!(api.reply(&subghz::reply(idle, None)), "idle, region EU\nsettings: 433.92 MHz AM650, +10 dBm, region EU, RAW not kept");
 }
+
+#[test]
+fn put_takes_its_file_from_input() {
+    use crate::api::files::Put;
+    use crate::api::ir::{self, Op};
+    let api = crate::api::text("ir").unwrap();
+    let call = api.parse("put \"Living room\" replace").unwrap();
+    let call = api.input(&call, "Filetype: IR signals file\n\"quoted\"\n".into()).unwrap();
+    let put = Put { name: "Living room".into(), text: "Filetype: IR signals file\n\"quoted\"\n".into(), replace: true };
+    assert_eq!(ir::decode(&call), Some(Op::Put(put)));
+    assert!(api.needs_control(&call));
+    assert!(api.input(&api.parse("list").unwrap(), String::new()).is_none());
+    assert!(api.parse("put a b").is_err());
+    for engine in ["nfc", "subghz"] {
+        let api = crate::api::text(engine).unwrap();
+        assert!(api.input(&api.parse("put x").unwrap(), "text".into()).is_some(), "{engine}");
+    }
+}

@@ -57,7 +57,7 @@ pub struct Get {}
 /// it decodes at once. A scan with the same settings while one runs extends it.
 #[derive(Clone, PartialEq, Message)]
 pub struct Scan {
-    /// 0: [`SCAN_KHZ`].
+    /// 0: the settings' channel ([`SCAN_KHZ`] until one is set).
     #[prost(uint32, tag = "1")]
     pub khz: u32,
     #[prost(uint32, tag = "2")]
@@ -65,7 +65,7 @@ pub struct Scan {
     /// Only `khz`, instead of hopping the band around it.
     #[prost(bool, tag = "3")]
     pub fixed: bool,
-    /// Also save signals nothing decodes, as RAW recordings.
+    /// Also save signals nothing decodes, as RAW recordings; always, when the settings say so.
     #[prost(bool, tag = "4")]
     pub keep_raw: bool,
 }
@@ -357,6 +357,7 @@ impl super::TextApi for Text {
             ["show", name] => Op::Show(Show { name: name.to_string() }),
             ["delete", name] => Op::Delete(Delete { name: name.to_string() }),
             ["rename", name, to] => Op::Rename(Rename { name: name.to_string(), to: to.to_string() }),
+            ["put", name, rest @ ..] => Op::Put(Put::parse(name, rest)?),
             ["set", what, value] => Op::Set(set(what, value)?),
             _ => return Err(format!("subghz: {}", self.usage())),
         };
@@ -365,6 +366,13 @@ impl super::TextApi for Text {
 
     fn needs_control(&self, call: &[u8]) -> bool {
         needs_control(call)
+    }
+
+    fn input(&self, data: &[u8], input: String) -> Option<Vec<u8>> {
+        match decode(data)? {
+            Op::Put(put) => Some(call(Op::Put(Put { text: input, ..put }))),
+            _ => None,
+        }
     }
 
     fn reply(&self, data: &[u8]) -> String {
@@ -405,6 +413,6 @@ impl super::TextApi for Text {
     }
 
     fn usage(&self) -> &'static str {
-        "get | scan [SECS] [KHZ] [fixed] [raw] | send NAME [REPEATS] | stop | list | show NAME | delete NAME | rename NAME TO | set region EU|US | set khz KHZ | set preset NAME | set power DBM | set raw on|off"
+        "get | scan [SECS] [KHZ] [fixed] [raw] | send NAME [REPEATS] | stop | list | show NAME | delete NAME | rename NAME TO | put NAME [replace] < FILE | set region EU|US | set khz KHZ | set preset NAME | set power DBM | set raw on|off"
     }
 }

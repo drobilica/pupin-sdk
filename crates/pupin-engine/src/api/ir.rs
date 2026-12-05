@@ -221,6 +221,7 @@ impl super::TextApi for Text {
             ["show", name] => Op::Show(Show { name: name.to_string() }),
             ["delete", name] => Op::Delete(Delete { name: name.to_string() }),
             ["rename", name, to] => Op::Rename(Rename { name: name.to_string(), to: to.to_string() }),
+            ["put", name, rest @ ..] => Op::Put(Put::parse(name, rest)?),
             _ => return Err(format!("ir: {}", self.usage())),
         };
         Ok(call(op))
@@ -228,6 +229,13 @@ impl super::TextApi for Text {
 
     fn needs_control(&self, call: &[u8]) -> bool {
         needs_control(call)
+    }
+
+    fn input(&self, data: &[u8], input: String) -> Option<Vec<u8>> {
+        match decode(data)? {
+            Op::Put(put) => Some(call(Op::Put(Put { text: input, ..put }))),
+            _ => None,
+        }
     }
 
     fn reply(&self, data: &[u8]) -> String {
@@ -259,6 +267,6 @@ impl super::TextApi for Text {
     }
 
     fn usage(&self) -> &'static str {
-        "get | learn [SECS] | save REMOTE BUTTON | send REMOTE BUTTON | stop | list | show REMOTE | delete REMOTE | rename REMOTE TO"
+        "get | learn [SECS] | save REMOTE BUTTON | send REMOTE BUTTON | stop | list | show REMOTE | delete REMOTE | rename REMOTE TO | put REMOTE [replace] < FILE"
     }
 }

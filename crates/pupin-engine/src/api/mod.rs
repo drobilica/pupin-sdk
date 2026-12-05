@@ -37,6 +37,11 @@ pub trait TextApi {
         None
     }
 
+    /// The call with `input` (the command line's stdin) added, for a call that takes it.
+    fn input(&self, _call: &[u8], _input: String) -> Option<Vec<u8>> {
+        None
+    }
+
     /// One line per call, for `megalink --help`.
     fn usage(&self) -> &'static str;
 }

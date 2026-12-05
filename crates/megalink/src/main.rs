@@ -308,7 +308,12 @@ fn step(link: &mut Link, s: &str) -> Result<(), String> {
         },
         "call" => {
             let (api, words) = engine_arg(arg, "call:ENGINE:WORDS")?;
-            let data = api.parse(words)?;
+            let mut data = api.parse(words)?;
+            if api.input(&data, String::new()).is_some() {
+                let mut input = String::new();
+                std::io::stdin().read_to_string(&mut input).map_err(|e| format!("stdin: {e}"))?;
+                data = api.input(&data, input).unwrap_or(data);
+            }
             let control = api.needs_control(&data);
             link.done(Body::EngineWatch(EngineWatch { engine: api.engine().into() }), Duration::from_secs(5))?;
             let reply = match link.ask(Body::EngineCall(EngineCall { engine: api.engine().into(), data: data.clone(), control }), Duration::from_secs(10))? {

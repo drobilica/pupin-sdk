@@ -36,6 +36,18 @@ pub struct Put {
     pub replace: bool,
 }
 
+impl Put {
+    /// The text form `put NAME [replace]`; the text comes from [`TextApi::input`](super::TextApi::input).
+    pub(crate) fn parse(name: &str, rest: &[&str]) -> Result<Put, String> {
+        let replace = match rest {
+            [] => false,
+            ["replace"] => true,
+            _ => return Err("put NAME [replace]".into()),
+        };
+        Ok(Put { name: name.to_string(), text: String::new(), replace })
+    }
+}
+
 #[derive(Clone, PartialEq, Message)]
 pub struct Names {
     #[prost(string, repeated, tag = "1")]
