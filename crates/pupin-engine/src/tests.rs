@@ -449,6 +449,8 @@ fn bluetooth_watches_list_trackers_and_locate_one() {
     assert_eq!(api.reply(&watching.encode_to_vec()), format!("radio on,  , watching 12 s more\ntrackers:\n{lines}"));
     let trackers = api.parse("trackers 50").unwrap();
     assert!(api.pending(&trackers, &watching.encode_to_vec()) && !api.pending(&trackers, &State::default().encode_to_vec()));
+    let longer = State { watch_secs_left: 900, ..State::default() };
+    assert!(!api.pending(&trackers, &longer.encode_to_vec()), "joining an app's longer watch answers at once");
     let done = |trackers: Vec<Tracker>| bluetooth::event(Happened::Done(Done { job: Job::Watching as i32, trackers, ..Done::default() }));
     assert_eq!(api.finished(&trackers, &done(vec![tag.clone(), tile])), Some(Ok(format!("watching done\n{lines}"))));
     assert_eq!(api.finished(&trackers, &done(Vec::new())), Some(Ok("watching done\nno trackers heard".into())));

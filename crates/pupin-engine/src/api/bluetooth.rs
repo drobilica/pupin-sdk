@@ -106,7 +106,7 @@ pub struct Reset {}
 
 /// Listens for item trackers for `seconds` (0: [`WATCH_SECS`], at most [`WATCH_MAX_SECS`]),
 /// following each through its address changes and judging which stay with you. A Watch while
-/// one runs extends it and keeps what it heard. `StopScan` ends it.
+/// one runs extends it, never shortens it, and keeps what it heard. `StopScan` ends it.
 #[derive(Clone, PartialEq, Message)]
 pub struct Watch {
     #[prost(uint32, tag = "1")]
@@ -528,7 +528,7 @@ impl super::TextApi for Text {
         let Ok(s) = State::decode(reply) else { return false };
         match op {
             Op::Scan(_) => s.scanning,
-            Op::Watch(_) => s.watch_secs_left > 0,
+            Op::Watch(_) => (1..=TEXT_WATCH_MAX_SECS).contains(&s.watch_secs_left),
             op => job_of(&op).is_some() && s.job() != Job::None,
         }
     }
