@@ -126,6 +126,9 @@ pub struct Ap {
     pub security: String,
     #[prost(bool, tag = "7")]
     pub active: bool,
+    /// Channel width; 0 when unknown.
+    #[prost(uint32, tag = "8")]
+    pub width_mhz: u32,
 }
 
 /// Every reply, and the state event.
@@ -209,6 +212,22 @@ pub fn password_ok(pw: &str, wep: bool) -> bool {
     if wep { matches!(n, 5 | 13) || (hex && matches!(n, 10 | 26)) } else { (8..=63).contains(&n) || (hex && n == 64) }
 }
 
+/// A signal percentage as dBm, the way every client shows it.
+pub fn dbm(signal: u32) -> i32 {
+    signal.min(100) as i32 / 2 - 100
+}
+
+fn describe_ap(ap: &Ap) -> String {
+    let mut words = vec![if ap.active { "*" } else { " " }.to_string(), ap.bssid.clone(), if ap.ssid.is_empty() { "(hidden)".into() } else { ap.ssid.clone() }];
+    words.push(format!("ch {} {} MHz", ap.channel, ap.freq_mhz));
+    if ap.width_mhz > 0 {
+        words.push(format!("{} MHz wide", ap.width_mhz));
+    }
+    words.push(format!("{} dBm", dbm(ap.signal)));
+    words.push(if ap.security.is_empty() { "open".into() } else { ap.security.clone() });
+    words.join(" ")
+}
+
 fn job_name(job: Job) -> &'static str {
     match job {
         Job::None => "idle",
@@ -241,6 +260,10 @@ fn describe(s: &State) -> String {
             tags.push("saved");
         }
         lines.push(format!("{} {} {}% {}", if n.active { "*" } else { " " }, n.ssid, n.signal, tags.join(" ")));
+    }
+    if !s.aps.is_empty() {
+        lines.push("access points:".into());
+        lines.extend(s.aps.iter().map(describe_ap));
     }
     lines.join("\n")
 }

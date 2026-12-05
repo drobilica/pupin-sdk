@@ -1,13 +1,18 @@
 //! The `bluetooth` engine's API: the radio, devices nearby and paired, pairing with its code
-//! prompts, connecting and forgetting.
+//! prompts, connecting and forgetting, and watching for item trackers.
 
 use prost::{Enumeration, Message, Oneof};
 
 pub const NAME: &str = "bluetooth";
+pub const WATCH_SECS: u32 = 60;
+pub const WATCH_MAX_SECS: u32 = 900;
+/// The text form's limit: `megalink` waits 60 s for a job to end.
+const TEXT_WATCH_MAX_SECS: u32 = 50;
+const TEXT_WATCH_SECS: u32 = 30;
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Call {
-    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
     pub op: Option<Op>,
 }
 
@@ -35,6 +40,8 @@ pub enum Op {
     /// Forgets every paired device.
     #[prost(message, tag = "10")]
     Reset(Reset),
+    #[prost(message, tag = "11")]
+    Watch(Watch),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -97,6 +104,18 @@ pub struct Forget {
 #[derive(Clone, PartialEq, Message)]
 pub struct Reset {}
 
+/// Listens for item trackers for `seconds` (0: [`WATCH_SECS`], at most [`WATCH_MAX_SECS`]),
+/// following each through its address changes and judging which stay with you. A Watch while
+/// one runs extends it and keeps what it heard. `StopScan` ends it.
+#[derive(Clone, PartialEq, Message)]
+pub struct Watch {
+    #[prost(uint32, tag = "1")]
+    pub seconds: u32,
+    /// A device address or a tracker id whose every signal reading comes as a [`Signal`].
+    #[prost(string, tag = "2")]
+    pub locate: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
 pub enum Job {
     None = 0,
@@ -109,6 +128,86 @@ pub enum Job {
     Disconnecting = 7,
     Forgetting = 8,
     Resetting = 9,
+    Watching = 10,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
+pub enum TrackerKind {
+    None = 0,
+    AirTag = 1,
+    /// Another tag on Apple's Find My network.
+    FindMy = 2,
+    /// AirPods, on Find My; not a tag.
+    AirPods = 3,
+    /// Another Apple device on Find My; not a tag.
+    AppleDevice = 4,
+    SmartTag = 5,
+    Tile = 6,
+    Chipolo = 7,
+    /// A tag on Google's Find Hub network.
+    FindHub = 8,
+}
+
+impl TrackerKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            TrackerKind::None => "",
+            TrackerKind::AirTag => "AirTag",
+            TrackerKind::FindMy => "Find My tag",
+            TrackerKind::AirPods => "AirPods",
+            TrackerKind::AppleDevice => "Apple device",
+            TrackerKind::SmartTag => "Galaxy SmartTag",
+            TrackerKind::Tile => "Tile",
+            TrackerKind::Chipolo => "Chipolo",
+            TrackerKind::FindHub => "Find Hub tag",
+        }
+    }
+
+    /// Made to be carried with something: the kinds that can be warned about.
+    pub fn is_tag(self) -> bool {
+        !matches!(self, TrackerKind::None | TrackerKind::AirPods | TrackerKind::AppleDevice)
+    }
+}
+
+/// An item tracker a watch heard.
+#[derive(Clone, PartialEq, Message)]
+pub struct Tracker {
+    /// The first address it was heard on; it stays when the tracker changes address.
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(string, tag = "2")]
+    pub address: String,
+    #[prost(enumeration = "TrackerKind", tag = "3")]
+    pub kind: i32,
+    /// It says it is away from its owner; unknown for most kinds.
+    #[prost(bool, optional, tag = "4")]
+    pub separated: Option<bool>,
+    #[prost(string, tag = "5")]
+    pub name: String,
+    /// Smoothed.
+    #[prost(sint32, tag = "6")]
+    pub rssi: i32,
+    /// Seconds since it was first heard.
+    #[prost(uint32, tag = "7")]
+    pub heard_s: u32,
+    /// How long it has stayed with you, once that is judged (10 minutes); else 0.
+    #[prost(uint32, tag = "8")]
+    pub with_you_s: u32,
+    /// A tag that stays with you and is away from its owner, or does not say.
+    #[prost(bool, tag = "9")]
+    pub warn: bool,
+}
+
+/// A signal reading of the device a watch locates.
+#[derive(Clone, PartialEq, Message)]
+pub struct Signal {
+    /// The tracker id, or the address for a device that is not a tracker.
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(string, tag = "2")]
+    pub address: String,
+    #[prost(sint32, tag = "3")]
+    pub rssi: i32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
@@ -162,6 +261,11 @@ pub struct Device {
     /// Bluetooth SIG company ids from its manufacturer data.
     #[prost(uint32, repeated, tag = "11")]
     pub manufacturers: Vec<u32>,
+    #[prost(enumeration = "TrackerKind", tag = "12")]
+    pub tracker: i32,
+    /// For trackers that say whether they are away from their owner.
+    #[prost(bool, optional, tag = "13")]
+    pub separated: Option<bool>,
 }
 
 /// Every reply, and the state event.
@@ -187,6 +291,12 @@ pub struct State {
     /// Paired first, then by signal.
     #[prost(message, repeated, tag = "9")]
     pub devices: Vec<Device>,
+    /// Seconds until a watch ends; 0 when none runs.
+    #[prost(uint32, tag = "10")]
+    pub watch_secs_left: u32,
+    /// What the watch heard, those to warn about first, then by signal.
+    #[prost(message, repeated, tag = "11")]
+    pub trackers: Vec<Tracker>,
 }
 
 /// A job finished; an empty `error` is success.
@@ -198,11 +308,14 @@ pub struct Done {
     pub address: String,
     #[prost(string, tag = "3")]
     pub error: String,
+    /// A watch's trackers when it ended.
+    #[prost(message, repeated, tag = "4")]
+    pub trackers: Vec<Tracker>,
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Event {
-    #[prost(oneof = "Happened", tags = "1, 2")]
+    #[prost(oneof = "Happened", tags = "1, 2, 3, 4")]
     pub happened: Option<Happened>,
 }
 
@@ -212,6 +325,11 @@ pub enum Happened {
     State(State),
     #[prost(message, tag = "2")]
     Done(Done),
+    /// A watch heard a tracker for the first time, or it is now one to warn about.
+    #[prost(message, tag = "3")]
+    Tracker(Tracker),
+    #[prost(message, tag = "4")]
+    Signal(Signal),
 }
 
 pub fn call(op: Op) -> Vec<u8> {
@@ -242,7 +360,31 @@ fn job_name(job: Job) -> &'static str {
         Job::Disconnecting => "disconnecting",
         Job::Forgetting => "forgetting",
         Job::Resetting => "resetting",
+        Job::Watching => "watching",
     }
+}
+
+fn span(secs: u32) -> String {
+    if secs < 120 { format!("{secs} s") } else { format!("{} min", secs / 60) }
+}
+
+/// One line: `!` first for a tracker to warn about.
+pub fn describe_tracker(t: &Tracker) -> String {
+    format!("{} {}", if t.warn { "!" } else { " " }, tracker_words(t))
+}
+
+fn tracker_words(t: &Tracker) -> String {
+    let mut head = vec![t.kind().label().to_string()];
+    if !t.name.is_empty() {
+        head.push(format!("\"{}\"", t.name));
+    }
+    head.extend([t.address.clone(), format!("{} dBm", t.rssi)]);
+    let mut tail = Vec::new();
+    if t.separated == Some(true) {
+        tail.push("separated".to_string());
+    }
+    tail.push(if t.with_you_s > 0 { format!("with you {}", span(t.with_you_s)) } else { format!("heard {}", span(t.heard_s)) });
+    format!("{} {}", head.join(" "), tail.join(", "))
 }
 
 fn prompt_text(p: &Prompt) -> String {
@@ -263,6 +405,9 @@ fn describe(s: &State) -> String {
     if s.scanning {
         head.push("scanning".into());
     }
+    if s.watch_secs_left > 0 {
+        head.push(format!("watching {} s more", s.watch_secs_left));
+    }
     if s.job() != Job::None {
         head.push(format!("{} {}", job_name(s.job()), s.job_address).trim_end().to_string());
     }
@@ -276,6 +421,10 @@ fn describe(s: &State) -> String {
         tags.extend(d.rssi.map(|r| format!("{r} dBm")));
         let name = if d.name.is_empty() { "?" } else { &d.name };
         lines.push(format!("{} {} {} {}", if d.connected { "*" } else { " " }, d.address, name, tags.join(" ")).trim_end().to_string());
+    }
+    if !s.trackers.is_empty() {
+        lines.push("trackers:".into());
+        lines.extend(s.trackers.iter().map(describe_tracker));
     }
     lines.join("\n")
 }
@@ -291,13 +440,30 @@ fn job_of(op: &Op) -> Option<(Job, &str)> {
         Op::Disconnect(d) => (Job::Disconnecting, d.address.as_str()),
         Op::Forget(f) => (Job::Forgetting, f.address.as_str()),
         Op::Reset(_) => (Job::Resetting, ""),
+        Op::Watch(_) => (Job::Watching, ""),
         Op::StopScan(_) | Op::Answer(_) => return None,
     })
 }
 
 fn done_text(d: &Done) -> Result<String, String> {
     let what = format!("{} {}", job_name(d.job()), d.address);
-    if d.error.is_empty() { Ok(format!("{} done", what.trim_end())) } else { Err(format!("{} failed: {}", what.trim_end(), d.error)) }
+    if !d.error.is_empty() {
+        return Err(format!("{} failed: {}", what.trim_end(), d.error));
+    }
+    let mut lines = vec![format!("{} done", what.trim_end())];
+    if d.job() == Job::Watching && d.trackers.is_empty() {
+        lines.push("no trackers heard".into());
+    }
+    lines.extend(d.trackers.iter().map(describe_tracker));
+    Ok(lines.join("\n"))
+}
+
+fn watch(seconds: Option<&str>, locate: String) -> Result<Op, String> {
+    let seconds = match seconds {
+        None => TEXT_WATCH_SECS,
+        Some(s) => s.parse().ok().filter(|n| (1..=TEXT_WATCH_MAX_SECS).contains(n)).ok_or_else(|| format!("not seconds from 1 to {TEXT_WATCH_MAX_SECS}: {s}"))?,
+    };
+    Ok(Op::Watch(Watch { seconds, locate }))
 }
 
 pub struct Text;
@@ -326,6 +492,10 @@ impl super::TextApi for Text {
             ["disconnect", a] => Op::Disconnect(Disconnect { address: address(a) }),
             ["forget", a] => Op::Forget(Forget { address: address(a) }),
             ["reset"] => Op::Reset(Reset {}),
+            ["trackers"] => watch(None, String::new())?,
+            ["trackers", s] => watch(Some(s), String::new())?,
+            ["locate", a] => watch(None, address(a))?,
+            ["locate", a, s] => watch(Some(s), address(a))?,
             _ => return Err(format!("bluetooth: {}", self.usage())),
         };
         Ok(call(op))
@@ -346,6 +516,8 @@ impl super::TextApi for Text {
         match Event::decode(data).map(|e| e.happened) {
             Ok(Some(Happened::State(s))) => describe(&s),
             Ok(Some(Happened::Done(d))) => done_text(&d).unwrap_or_else(|e| e),
+            Ok(Some(Happened::Tracker(t))) => format!("{} {}", if t.warn { "warning: tracker" } else { "tracker" }, tracker_words(&t)),
+            Ok(Some(Happened::Signal(s))) => format!("signal {} {} dBm", s.address, s.rssi),
             Ok(None) => "empty event".into(),
             Err(e) => format!("undecodable event: {e}"),
         }
@@ -356,6 +528,7 @@ impl super::TextApi for Text {
         let Ok(s) = State::decode(reply) else { return false };
         match op {
             Op::Scan(_) => s.scanning,
+            Op::Watch(_) => s.watch_secs_left > 0,
             op => job_of(&op).is_some() && s.job() != Job::None,
         }
     }
@@ -369,6 +542,6 @@ impl super::TextApi for Text {
     }
 
     fn usage(&self) -> &'static str {
-        "get | scan [SECONDS] | stop | radio on|off | pair MAC [yes|CODE] | answer yes|no|CODE | connect MAC | disconnect MAC | forget MAC | reset"
+        "get | scan [SECONDS] | stop | radio on|off | pair MAC [yes|CODE] | answer yes|no|CODE | connect MAC | disconnect MAC | forget MAC | reset | trackers [SECONDS] | locate MAC [SECONDS]"
     }
 }

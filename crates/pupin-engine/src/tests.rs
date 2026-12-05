@@ -383,6 +383,28 @@ fn the_wifi_text_form_round_trips_and_waits_for_jobs() {
 }
 
 #[test]
+fn wifi_access_points_show_width_and_dbm() {
+    use crate::api::wifi::{self, Ap, State};
+    let api = crate::api::text("wifi").unwrap();
+    let ap = |ssid: &str, width_mhz| Ap { bssid: "00:11:22:33:44:55".into(), ssid: ssid.into(), channel: 6, freq_mhz: 2437, signal: 60, security: "WPA2".into(), active: false, width_mhz };
+    let state = State { present: true, radio: true, aps: vec![ap("home", 40), ap("", 0)], ..State::default() };
+    assert_eq!(
+        api.reply(&state.encode_to_vec()),
+        "radio on, idle-off never\naccess points:\n  00:11:22:33:44:55 home ch 6 2437 MHz 40 MHz wide -70 dBm WPA2\n  00:11:22:33:44:55 (hidden) ch 6 2437 MHz -70 dBm WPA2"
+    );
+    assert_eq!((wifi::dbm(0), wifi::dbm(100), wifi::dbm(255)), (-100, -50, -50));
+    #[derive(Clone, PartialEq, Message)]
+    struct OldAp {
+        #[prost(string, tag = "1")]
+        bssid: String,
+        #[prost(uint32, tag = "5")]
+        signal: u32,
+    }
+    let old = Ap::decode(OldAp { bssid: "aa".into(), signal: 40 }.encode_to_vec().as_slice()).unwrap();
+    assert_eq!((old.signal, old.width_mhz), (40, 0), "an AP from an older engine decodes");
+}
+
+#[test]
 fn the_bluetooth_text_form_round_trips_and_waits_for_jobs() {
     use crate::api::bluetooth::{self, Device, Done, Happened, Job, Op, Prompt, PromptKind, State};
     let api = crate::api::text("bluetooth").unwrap();
@@ -403,11 +425,46 @@ fn the_bluetooth_text_form_round_trips_and_waits_for_jobs() {
     assert!(api.pending(&pair, &state(Job::Pairing, false).encode_to_vec()));
     let scan = api.parse("scan").unwrap();
     assert!(api.pending(&scan, &state(Job::None, true).encode_to_vec()) && !api.pending(&scan, &state(Job::None, false).encode_to_vec()));
-    let done = |job: Job, address: &str, error: &str| bluetooth::event(Happened::Done(Done { job: job as i32, address: address.into(), error: error.into() }));
+    let done = |job: Job, address: &str, error: &str| bluetooth::event(Happened::Done(Done { job: job as i32, address: address.into(), error: error.into(), ..Done::default() }));
     assert_eq!(api.finished(&pair, &done(Job::Pairing, "AA:BB:CC:DD:EE:FF", "")), Some(Ok("pairing AA:BB:CC:DD:EE:FF done".into())));
     assert_eq!(api.finished(&pair, &done(Job::Pairing, "AA:BB:CC:DD:EE:FF", "wrong code")), Some(Err("pairing AA:BB:CC:DD:EE:FF failed: wrong code".into())));
     assert_eq!(api.finished(&pair, &done(Job::Connecting, "AA:BB:CC:DD:EE:FF", "")), None, "another job's Done");
     assert_eq!(api.finished(&scan, &done(Job::Scanning, "", "")), Some(Ok("scanning done".into())));
+}
+
+#[test]
+fn bluetooth_watches_list_trackers_and_locate_one() {
+    use crate::api::bluetooth::{self, Device, Done, Happened, Job, Op, Signal, State, Tracker, TrackerKind};
+    let api = crate::api::text("bluetooth").unwrap();
+    assert!(matches!(bluetooth::decode(&api.parse("trackers").unwrap()), Some(Op::Watch(w)) if w.seconds == 30 && w.locate.is_empty()));
+    let locate = api.parse("locate 7a:1c:00:00:00:01 20").unwrap();
+    assert!(api.needs_control(&locate));
+    assert!(matches!(bluetooth::decode(&locate), Some(Op::Watch(w)) if w.seconds == 20 && w.locate == "7A:1C:00:00:00:01"));
+    assert!(api.parse("trackers 51").is_err() && api.parse("trackers 0").is_err() && api.parse("locate").is_err());
+
+    let tag = Tracker { id: "7A:1C:00:00:00:01".into(), address: "7A:1C:00:00:00:09".into(), kind: TrackerKind::AirTag as i32, separated: Some(true), rssi: -58, heard_s: 760, with_you_s: 720, warn: true, ..Tracker::default() };
+    let tile = Tracker { id: "E3:90:00:00:00:02".into(), address: "E3:90:00:00:00:02".into(), kind: TrackerKind::Tile as i32, name: "Keys".into(), rssi: -77, heard_s: 40, ..Tracker::default() };
+    let lines = "! AirTag 7A:1C:00:00:00:09 -58 dBm separated, with you 12 min\n  Tile \"Keys\" E3:90:00:00:00:02 -77 dBm heard 40 s";
+    let watching = State { present: true, radio: true, watch_secs_left: 12, trackers: vec![tag.clone(), tile.clone()], ..State::default() };
+    assert_eq!(api.reply(&watching.encode_to_vec()), format!("radio on,  , watching 12 s more\ntrackers:\n{lines}"));
+    let trackers = api.parse("trackers 50").unwrap();
+    assert!(api.pending(&trackers, &watching.encode_to_vec()) && !api.pending(&trackers, &State::default().encode_to_vec()));
+    let done = |trackers: Vec<Tracker>| bluetooth::event(Happened::Done(Done { job: Job::Watching as i32, trackers, ..Done::default() }));
+    assert_eq!(api.finished(&trackers, &done(vec![tag.clone(), tile])), Some(Ok(format!("watching done\n{lines}"))));
+    assert_eq!(api.finished(&trackers, &done(Vec::new())), Some(Ok("watching done\nno trackers heard".into())));
+    assert_eq!(api.event(&bluetooth::event(Happened::Tracker(tag))), "warning: tracker AirTag 7A:1C:00:00:00:09 -58 dBm separated, with you 12 min");
+    assert_eq!(api.event(&bluetooth::event(Happened::Signal(Signal { id: "x".into(), address: "7A:1C:00:00:00:09".into(), rssi: -61 }))), "signal 7A:1C:00:00:00:09 -61 dBm");
+    assert!(TrackerKind::Tile.is_tag() && !TrackerKind::AirPods.is_tag() && !TrackerKind::None.is_tag());
+
+    #[derive(Clone, PartialEq, Message)]
+    struct OldDevice {
+        #[prost(string, tag = "1")]
+        address: String,
+        #[prost(uint32, repeated, tag = "11")]
+        manufacturers: Vec<u32>,
+    }
+    let old = Device::decode(OldDevice { address: "a".into(), manufacturers: vec![76] }.encode_to_vec().as_slice()).unwrap();
+    assert_eq!((old.tracker(), old.separated), (TrackerKind::None, None), "a device from an older engine decodes");
 }
 
 #[test]
