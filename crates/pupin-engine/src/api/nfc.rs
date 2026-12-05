@@ -15,7 +15,7 @@ const TEXT_READ_MAX_SECS: u32 = 50;
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Call {
-    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12")]
     pub op: Option<Op>,
 }
 
@@ -41,6 +41,10 @@ pub enum Op {
     Rename(Rename),
     #[prost(message, tag = "10")]
     Put(Put),
+    #[prost(message, tag = "11")]
+    ReadSectors(ReadSectors),
+    #[prost(message, tag = "12")]
+    Write(Write),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -83,7 +87,58 @@ pub struct Emulate {
     pub uid: Vec<u8>,
 }
 
-/// Ends a read or an emulation.
+#[derive(Clone, PartialEq, Message)]
+pub struct ReadSectors {
+    /// Optional known six-byte MIFARE Classic key, most significant byte first.
+    #[prost(uint64, optional, tag = "1")]
+    pub key: Option<u64>,
+    #[prost(uint32, tag = "2")]
+    pub secs: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Write {
+    #[prost(uint32, tag = "1")]
+    pub secs: u32,
+    #[prost(oneof = "WriteContent", tags = "2, 3, 4, 5")]
+    pub content: Option<WriteContent>,
+}
+
+#[derive(Clone, PartialEq, Oneof)]
+pub enum WriteContent {
+    #[prost(string, tag = "2")]
+    Url(String),
+    #[prost(string, tag = "3")]
+    Text(String),
+    #[prost(message, tag = "4")]
+    Wifi(WifiRecord),
+    #[prost(string, tag = "5")]
+    Saved(String),
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct WifiRecord {
+    #[prost(string, tag = "1")]
+    pub ssid: String,
+    #[prost(string, tag = "2")]
+    pub password: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Sectors {
+    #[prost(uint32, tag = "1")]
+    pub done: u32,
+    #[prost(uint32, tag = "2")]
+    pub total: u32,
+    #[prost(uint32, tag = "3")]
+    pub keys_found: u32,
+    #[prost(uint32, tag = "4")]
+    pub blocks: u32,
+    #[prost(uint32, tag = "5")]
+    pub total_blocks: u32,
+}
+
+/// Ends a read, write or emulation.
 #[derive(Clone, PartialEq, Message)]
 pub struct Stop {}
 
@@ -115,6 +170,8 @@ pub enum Job {
     None = 0,
     Reading = 1,
     Emulating = 2,
+    ReadingSectors = 3,
+    Writing = 4,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -164,6 +221,8 @@ pub struct State {
     /// Why NFC does not work, when it does not.
     #[prost(string, tag = "4")]
     pub problem: String,
+    #[prost(message, optional, tag = "5")]
+    pub sectors: Option<Sectors>,
 }
 
 /// Every reply: the state, and what a `List`, `Show` or `Save` answers.
@@ -229,7 +288,7 @@ pub struct Done {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Event {
-    #[prost(oneof = "Happened", tags = "1, 2")]
+    #[prost(oneof = "Happened", tags = "1, 2, 3")]
     pub happened: Option<Happened>,
 }
 
@@ -239,6 +298,8 @@ pub enum Happened {
     State(State),
     #[prost(message, tag = "2")]
     Done(Done),
+    #[prost(message, tag = "3")]
+    Sectors(Sectors),
 }
 
 pub fn call(op: Op) -> Vec<u8> {
@@ -281,6 +342,8 @@ fn describe(s: &State) -> String {
     let mut lines = vec![match (s.job(), &s.emulation) {
         (Job::None, _) => "idle".to_string(),
         (Job::Reading, _) => "reading…".into(),
+        (Job::ReadingSectors, _) => s.sectors.as_ref().map_or_else(|| "reading sectors…".into(), sectors_text),
+        (Job::Writing, _) => "waiting to write and verify…".into(),
         (Job::Emulating, Some(e)) => format!(
             "emulating {}: field {}, {} selects, {} reads, {} writes",
             e.name,
@@ -298,6 +361,15 @@ fn describe(s: &State) -> String {
         lines.push(s.problem.clone());
     }
     lines.join("\n")
+}
+
+fn sectors_text(sectors: &Sectors) -> String {
+    format!("sectors {}/{}, {} opened, {}/{} blocks", sectors.done, sectors.total, sectors.keys_found, sectors.blocks, sectors.total_blocks)
+}
+
+pub fn classic_key(text: &str) -> Option<u64> {
+    (text.len() == 12 && text.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(text).and_then(|s| u64::from_str_radix(s, 16).ok())
 }
 
 fn done_text(d: &Done) -> Result<String, String> {
@@ -351,6 +423,20 @@ impl super::TextApi for Text {
                 None => read(secs(s, TEXT_READ_MAX_SECS)?, Technology::A),
             },
             ["read", s, t] => read(secs(s, TEXT_READ_MAX_SECS)?, technology(t).ok_or_else(|| format!("not a, b, f or v: {t}"))?),
+            ["read-sectors", rest @ ..] if rest.len() <= 2 => Op::ReadSectors(ReadSectors {
+                secs: rest.first().map(|s| secs(s, TEXT_READ_MAX_SECS)).transpose()?.unwrap_or(0),
+                key: rest.get(1).map(|s| classic_key(s).ok_or("expected a 12-digit hex Classic key")).transpose()?,
+            }),
+            ["write", kind, value, rest @ ..] if rest.len() <= 1 => {
+                let content = match *kind {
+                    "url" => WriteContent::Url((*value).into()),
+                    "text" => WriteContent::Text((*value).into()),
+                    "wifi" => WriteContent::Wifi(WifiRecord { ssid: (*value).into(), password: String::new() }),
+                    "saved" => WriteContent::Saved((*value).into()),
+                    _ => return Err("write expects url, text, wifi or saved".into()),
+                };
+                Op::Write(Write { secs: rest.first().map(|s| secs(s, TEXT_READ_MAX_SECS)).transpose()?.unwrap_or(0), content: Some(content) })
+            }
             ["save"] => Op::Save(Save::default()),
             ["save", name] => Op::Save(Save { name: name.to_string() }),
             ["emulate", name] => Op::Emulate(Emulate { name: name.to_string(), ..Emulate::default() }),
@@ -380,6 +466,13 @@ impl super::TextApi for Text {
     fn input(&self, data: &[u8], input: String) -> Option<Vec<u8>> {
         match decode(data)? {
             Op::Put(put) => Some(call(Op::Put(Put { text: input, ..put }))),
+            Op::Write(mut write) => match write.content.as_mut()? {
+                WriteContent::Wifi(wifi) => {
+                    wifi.password = input.strip_suffix("\r\n").or_else(|| input.strip_suffix('\n')).unwrap_or(&input).into();
+                    Some(call(Op::Write(write)))
+                }
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -397,23 +490,32 @@ impl super::TextApi for Text {
         match Event::decode(data).map(|e| e.happened) {
             Ok(Some(Happened::State(s))) => describe(&s),
             Ok(Some(Happened::Done(d))) => done_text(&d).unwrap_or_else(|e| format!("failed: {e}")),
+            Ok(Some(Happened::Sectors(s))) => sectors_text(&s),
             Ok(None) => "empty event".into(),
             Err(e) => format!("undecodable event: {e}"),
         }
     }
 
-    /// A read waits for its tag; an emulation returns at once.
     fn pending(&self, call: &[u8], reply: &[u8]) -> bool {
-        matches!(decode(call), Some(Op::Read(_))) && Reply::decode(reply).is_ok_and(|r| r.state.is_some_and(|s| s.job() == Job::Reading))
+        job_of(decode(call)).is_some_and(|job| Reply::decode(reply).is_ok_and(|r| r.state.is_some_and(|s| s.job() == job)))
     }
 
     fn finished(&self, call: &[u8], event: &[u8]) -> Option<Result<String, String>> {
-        let Some(Op::Read(_)) = decode(call) else { return None };
+        let job = job_of(decode(call))?;
         let Happened::Done(d) = Event::decode(event).ok()?.happened? else { return None };
-        (d.job() == Job::Reading).then(|| done_text(&d))
+        (d.job() == job).then(|| done_text(&d))
     }
 
     fn usage(&self) -> &'static str {
-        "get | read [SECS] [a|b|f|v] | save [NAME] | emulate NAME [SECS] | emulate-uid UID [SECS] | stop | list [tags] | show [NAME] | delete NAME | rename NAME TO | put NAME [replace] < FILE"
+        "get | read [SECS] [a|b|f|v] | read-sectors [SECS] [KEY] | write url|text|wifi|saved VALUE [SECS] (Wi-Fi password on stdin) | save [NAME] | emulate NAME [SECS] | emulate-uid UID [SECS] | stop | list [tags] | show [NAME] | delete NAME | rename NAME TO | put NAME [replace] < FILE"
+    }
+}
+
+fn job_of(op: Option<Op>) -> Option<Job> {
+    match op {
+        Some(Op::Read(_)) => Some(Job::Reading),
+        Some(Op::ReadSectors(_)) => Some(Job::ReadingSectors),
+        Some(Op::Write(_)) => Some(Job::Writing),
+        _ => None,
     }
 }

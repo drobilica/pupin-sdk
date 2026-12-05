@@ -710,3 +710,21 @@ fn nfc_text_calls_show_the_last_tag_and_parse_a_typed_uid() {
     assert!(text.parse("emulate-uid 012345").is_err());
     assert!(text.parse("emulate-uid ffffffgf").is_err());
 }
+
+#[test]
+fn nfc_sector_read_and_verified_write_have_distinct_jobs_and_private_wifi_input() {
+    use crate::api::{TextApi, nfc::*};
+    let sectors = Text.parse("read-sectors 10 112233445566").unwrap();
+    assert_eq!(decode(&sectors), Some(Op::ReadSectors(ReadSectors { key: Some(0x112233445566), secs: 10 })));
+    let request = Text.parse("write wifi fixture 12").unwrap();
+    let request = Text.input(&request, "secret123\r\n".into()).unwrap();
+    assert_eq!(decode(&request), Some(Op::Write(Write {
+        secs: 12, content: Some(WriteContent::Wifi(WifiRecord { ssid: "fixture".into(), password: "secret123".into() })),
+    })));
+    let started = reply(State { job: Job::Writing as i32, ..State::default() }, None);
+    assert!(Text.pending(&request, &started));
+    assert!(!Text.reply(&started).contains("secret"));
+    let done = event(Happened::Done(Done { job: Job::Writing as i32, error: String::new(), summary: "written and verified".into() }));
+    assert_eq!(Text.finished(&request, &done), Some(Ok("written and verified".into())));
+    assert_eq!(Text.finished(&sectors, &done), None);
+}
