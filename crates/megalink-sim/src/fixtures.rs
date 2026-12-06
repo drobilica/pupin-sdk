@@ -515,6 +515,37 @@ fn tags(state: &mut nfc::State, call: &[u8]) -> Result<Outcome, Refusal> {
     let mut answer = None;
     match nfc::decode(call) {
         Some(Op::Get(_)) => {}
+        Some(Op::Show(r)) if r.name.is_empty() || r.name == "Sample tag" => {
+            let tag = if r.name.is_empty() {
+                state
+                    .tag
+                    .clone()
+                    .ok_or_else(|| Refusal::new(FailureCode::NotFound, "no tag read"))?
+            } else {
+                sample_tag()
+            };
+            let details = nfc::TagDetails {
+                tag: Some(tag),
+                memory_unit: "Pages".into(),
+                memory: vec![nfc::MemoryRow {
+                    index: 4,
+                    data: "03 11 D1 01".into(),
+                }],
+                records: vec![nfc::NdefRecord {
+                    label: "URI".into(),
+                    kind: "URI".into(),
+                    bytes: 17,
+                    content: "https://example.test/".into(),
+                }],
+                ..nfc::TagDetails::default()
+            };
+            return Ok(Outcome::reply(nfc::details_reply(
+                state.clone(),
+                None,
+                details,
+            )));
+        }
+
         Some(Op::List(_)) => answer = names("Sample tag"),
         Some(Op::Figures(_)) => {
             return Ok(Outcome::reply(nfc::figure_reply(state.clone(), Vec::new())));
@@ -530,18 +561,22 @@ fn tags(state: &mut nfc::State, call: &[u8]) -> Result<Outcome, Refusal> {
     ))
 }
 
-fn nfc_done(state: &mut nfc::State) -> Vec<Vec<u8>> {
-    if state.job() != nfc::Job::Reading {
-        return Vec::new();
-    }
-    state.job = nfc::Job::None as i32;
-    state.tag = Some(nfc::Tag {
+fn sample_tag() -> nfc::Tag {
+    nfc::Tag {
         kind: "NTAG215".into(),
         uid: "04 01 02 03 04 05 06".into(),
         memory: 504,
         ndef: "https://example.test/".into(),
         ..nfc::Tag::default()
-    });
+    }
+}
+
+fn nfc_done(state: &mut nfc::State) -> Vec<Vec<u8>> {
+    if state.job() != nfc::Job::Reading {
+        return Vec::new();
+    }
+    state.job = nfc::Job::None as i32;
+    state.tag = Some(sample_tag());
     vec![
         nfc::event(nfc::Happened::State(state.clone())),
         nfc::event(nfc::Happened::Done(nfc::Done {
