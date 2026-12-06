@@ -16,6 +16,7 @@ pub struct Link {
     stream: Transport,
     reader: Reader,
     next: u32,
+    welcome: Welcome,
     forward: Option<(Option<String>, u16)>,
 }
 
@@ -178,6 +179,7 @@ impl Link {
             stream,
             reader: Reader::new(),
             next: 0,
+            welcome: Welcome::default(),
             forward,
         };
         match link.ask(
@@ -188,9 +190,16 @@ impl Link {
             }),
             Duration::from_secs(5),
         )? {
-            Body::Welcome(_) => Ok(link),
+            Body::Welcome(welcome) => {
+                link.welcome = welcome;
+                Ok(link)
+            }
             other => Err(format!("no welcome: {}", describe(&other))),
         }
+    }
+
+    pub fn welcome(&self) -> &Welcome {
+        &self.welcome
     }
 
     pub fn send(&mut self, body: Body) -> Result<u32, String> {

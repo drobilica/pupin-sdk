@@ -2,7 +2,7 @@ mod keyboard;
 mod layout;
 
 use megalink_client::{Link, describe};
-use megalink_proto::{Body, Decoder, FramePull, Key, KeyAction, Wake};
+use megalink_proto::{Body, Decoder, FramePull, Key, KeyAction, SessionAccess, Wake};
 use minifb::{InputCallback, Key as PcKey, MouseButton, MouseMode, Window, WindowOptions};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -83,6 +83,7 @@ struct Latest {
     pixels: Vec<u32>,
     status: Option<String>,
     stopped: bool,
+    access: Option<SessionAccess>,
 }
 
 fn session(
@@ -97,6 +98,13 @@ fn session(
     } else {
         Link::open(options.serial, options.address, "megalink-viewer")?
     };
+    let access = link.welcome().access();
+    if wifi {
+        latest
+            .lock()
+            .map_err(|_| "viewer state unavailable")?
+            .access = Some(access);
+    }
     if !wifi {
         let _ = link.done(Body::Wake(Wake {}), Duration::from_secs(3));
         let _ = link.done(
@@ -117,7 +125,9 @@ fn session(
             }
             match commands.try_recv() {
                 Ok(key) => {
-                    link.send(Body::Key(key))?;
+                    if access != SessionAccess::View {
+                        link.send(Body::Key(key))?;
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
@@ -204,6 +214,8 @@ fn run(options: Options) -> Result<(), String> {
     });
     let mut buffer = layout.background();
     let mut sequence = 0;
+    let mut title = String::from("megaLink");
+    let mut view_only = false;
     let mut pressed: HashMap<PcKey, String> = HashMap::new();
     let mut down = HashSet::new();
     let mut mods = keyboard::Modifiers::default();
@@ -217,16 +229,25 @@ fn run(options: Options) -> Result<(), String> {
                     sequence = frame.sequence;
                     layout.place(&frame.pixels, &mut buffer);
                 }
+                if let Some(access) = frame.access.take() {
+                    title = format!("megaLink · {}", access.label());
+                    view_only = access == SessionAccess::View;
+                    window.set_title(&title);
+                }
                 if let Some(status) = frame.status.take() {
                     if frame.stopped {
                         return Err(status);
                     }
-                    window.set_title(&format!("megaLink · {status}"));
+                    window.set_title(&format!("{title} · {status}"));
                 }
             }
             window
                 .update_with_buffer(&buffer, width, height)
                 .map_err(|e| e.to_string())?;
+            if view_only {
+                edges.borrow_mut().clear();
+                continue;
+            }
             if !window.is_active() {
                 for (_, key) in pressed.drain() {
                     send(&commands, &key, KeyAction::Up)?;
@@ -274,7 +295,7 @@ fn run(options: Options) -> Result<(), String> {
                 window.set_title(
                     &mods
                         .layer()
-                        .map_or_else(|| "megaLink".into(), |layer| format!("megaLink · {layer}")),
+                        .map_or_else(|| title.clone(), |layer| format!("{title} · {layer}")),
                 );
                 if let Some(key) = &mouse_key {
                     if composed(key) {

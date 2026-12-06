@@ -232,3 +232,12 @@ fn engine_messages_round_trip() {
         assert_eq!(r.next_message().unwrap(), Some(sent));
     }
 }
+
+#[test]
+fn welcome_without_a_session_grant_does_not_imply_control() {
+    use prost::Message;
+
+    let welcome = Welcome::decode(&[8, 1, 16, 31][..]).unwrap();
+    assert_eq!(welcome.caps, 31);
+    assert_eq!(welcome.access(), SessionAccess::Unreported);
+}

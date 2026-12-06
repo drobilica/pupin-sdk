@@ -85,10 +85,31 @@ pub struct Hello {
     pub client: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
+#[repr(i32)]
+pub enum SessionAccess {
+    Unreported = 0,
+    Local = 1,
+    View = 2,
+    Control = 3,
+}
+
+impl SessionAccess {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unreported => "unreported",
+            Self::Local => "local",
+            Self::View => "view only",
+            Self::Control => "control",
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Message)]
 pub struct Welcome {
     #[prost(uint32, tag = "1")]
     pub version: u32,
+    /// Protocol features supported by the server. See access for this session's permission.
     #[prost(uint64, tag = "2")]
     pub caps: u64,
     #[prost(uint32, tag = "3")]
@@ -97,6 +118,9 @@ pub struct Welcome {
     pub height: u32,
     #[prost(string, tag = "5")]
     pub device: String,
+    /// Permission assigned by the server for this session.
+    #[prost(enumeration = "SessionAccess", tag = "6")]
+    pub access: i32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -315,7 +339,10 @@ impl From<prost::DecodeError> for ProtoError {
 
 impl Envelope {
     pub fn new(id: u32, body: Body) -> Self {
-        Envelope { id, body: Some(body) }
+        Envelope {
+            id,
+            body: Some(body),
+        }
     }
 
     pub fn to_wire(&self) -> Result<Vec<u8>, ProtoError> {

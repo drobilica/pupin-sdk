@@ -26,6 +26,7 @@ steps:
   until:TEXT[:MS]   wait until the screen text contains TEXT (10 s by default)
   settle[:MS]       wait until the screen has been still for MS (50) milliseconds
   wait:MS           sleep
+  access            print the permission granted to this session
   state             print the foreground app, screen, lock and mirror state
   apps              list installed apps
   start:APP stop    start an app by id, stop the one in front
@@ -79,7 +80,7 @@ fn check(s: &str) -> Result<(), String> {
     };
     match cmd {
         "key" | "down" | "up" | "start" => need(!arg.is_empty(), "needs a value"),
-        "type" | "text" | "state" | "apps" | "stop" | "wake" | "engines" => Ok(()),
+        "type" | "text" | "state" | "access" | "apps" | "stop" | "wake" | "engines" => Ok(()),
         "call" => engine_arg(arg, "call:ENGINE:WORDS")
             .and_then(|(api, words)| api.parse(words))
             .map(drop)
@@ -185,6 +186,10 @@ fn step(link: &mut Link, s: &str) -> Result<(), String> {
         }
         "wait" => {
             std::thread::sleep(ms(arg)?);
+            Ok(())
+        }
+        "access" => {
+            println!("{}", link.welcome().access().label());
             Ok(())
         }
         "state" => match link.ask(Body::StatePull(StatePull {}), Duration::from_secs(5))? {

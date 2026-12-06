@@ -157,10 +157,16 @@ fn failure(code: FailureCode, message: impl Into<String>) -> Body {
     })
 }
 
-fn welcome(device: &str) -> Body {
+fn welcome(device: &str, access: Access) -> Body {
+    let access = match access {
+        Access::Local => SessionAccess::Local,
+        Access::View => SessionAccess::View,
+        Access::Control => SessionAccess::Control,
+    };
     Body::Welcome(Welcome {
         version: VERSION,
         caps: CAP_MIRROR | CAP_KEYS | CAP_TEXT | CAP_APPS | CAP_ENGINES,
+        access: access as i32,
         width: WIDTH as u32,
         height: HEIGHT as u32,
         device: device.into(),
@@ -353,7 +359,7 @@ impl<S: Screen, K: Keyboard> Server<S, K> {
             match body {
                 Body::Hello(h) if h.version >= 1 => {
                     c.hello = true;
-                    c.send(id, welcome(device));
+                    c.send(id, welcome(device, c.access));
                     self.refresh_indicator();
                 }
                 _ => {
@@ -401,6 +407,7 @@ impl<S: Screen, K: Keyboard> Server<S, K> {
             );
             return;
         }
+        let access = c.access;
         let controls = matches!(
             body,
             Body::Key(_)
@@ -417,7 +424,7 @@ impl<S: Screen, K: Keyboard> Server<S, K> {
         }
         match body {
             Body::Hello(_) => {
-                let reply = welcome(&self.device);
+                let reply = welcome(&self.device, access);
                 if let Some(c) = self.client(token) {
                     c.send(id, reply);
                 }

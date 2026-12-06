@@ -1,7 +1,7 @@
 use super::*;
 use crate::{Keyboard, Screen, Server};
 use megalink_proto::{
-    Body, EngineCall, Envelope, FramePull, Hello, Key, KeyAction, Reader, VERSION,
+    Body, EngineCall, Envelope, FramePull, Hello, Key, KeyAction, Reader, SessionAccess, VERSION,
 };
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
@@ -120,7 +120,29 @@ fn paired_roles_and_revoke_share_the_real_request_router() {
                 ..Hello::default()
             }),
         );
-        assert!(matches!(hello, Body::Welcome(_)));
+        let Body::Welcome(welcome) = hello else {
+            panic!("expected Welcome")
+        };
+        let control = permission == "control";
+        assert_eq!(
+            welcome.access(),
+            if control {
+                SessionAccess::Control
+            } else {
+                SessionAccess::View
+            }
+        );
+        assert_eq!(
+            roundtrip(
+                &mut stream,
+                90,
+                Body::Hello(Hello {
+                    version: VERSION,
+                    ..Hello::default()
+                })
+            ),
+            Body::Welcome(welcome),
+        );
         (peer, pin, stream)
     };
     let (_view_peer, _, mut view) = enrol("view");
