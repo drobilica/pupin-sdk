@@ -13,6 +13,14 @@ pub struct Store(PathBuf);
 
 impl Store {
     pub fn client() -> io::Result<Self> {
+        Self::client_store("megalink")
+    }
+
+    pub fn browser() -> io::Result<Self> {
+        Self::client_store("megalink-web")
+    }
+
+    fn client_store(name: &str) -> io::Result<Self> {
         let home = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)
@@ -22,7 +30,7 @@ impl Store {
                     .map(|home| home.join(".config"))
             })
             .ok_or_else(|| io::Error::other("no user configuration directory"))?;
-        Self::open(home.join("megalink"))
+        Self::open(home.join(name))
     }
 
     pub fn open(path: PathBuf) -> io::Result<Self> {

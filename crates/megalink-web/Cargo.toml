@@ -1,0 +1,17 @@
+[package]
+name = "megalink-web"
+edition.workspace = true
+version.workspace = true
+repository.workspace = true
+license = "MIT"
+description = "Local, view-only megaLink companion for a web browser"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+getrandom = "0.4"
+httparse = "1.10"
+libc = "0.2"
+megalink-client = { path = "../megalink-client" }
+megalink-proto = { path = "../megalink-proto" }
+megalink-secure = { path = "../megalink-secure" }
+subtle = "2"
+zeroize = "1"

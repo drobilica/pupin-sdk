@@ -1,6 +1,7 @@
 //! megaLink client connection, request framing and ADB tunnel lifetime.
 
 use megalink_proto::*;
+use megalink_secure::store::Store;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::ops::ControlFlow;
@@ -79,7 +80,11 @@ fn wifi_socket(address: &str) -> Result<TcpStream, String> {
 }
 
 pub fn pair_wifi(address: &str, code: &str, name: &str) -> Result<(), String> {
-    let store = megalink_secure::store::Store::client().map_err(|e| e.to_string())?;
+    let store = Store::client().map_err(|e| e.to_string())?;
+    pair_wifi_in(&store, address, code, name)
+}
+
+pub fn pair_wifi_in(store: &Store, address: &str, code: &str, name: &str) -> Result<(), String> {
     let identity = store.identity().map_err(|e| e.to_string())?;
     megalink_secure::pair_client(wifi_socket(address)?, &identity, code, name, |pin| {
         store.save_pin(address, &pin)
@@ -159,7 +164,11 @@ impl Link {
     }
 
     pub fn open_wifi(address: &str, client: &str) -> Result<Self, String> {
-        let store = megalink_secure::store::Store::client().map_err(|e| e.to_string())?;
+        let store = Store::client().map_err(|e| e.to_string())?;
+        Self::open_wifi_in(&store, address, client)
+    }
+
+    pub fn open_wifi_in(store: &Store, address: &str, client: &str) -> Result<Self, String> {
         let peer = store
             .pin(address)
             .map_err(|e| e.to_string())?

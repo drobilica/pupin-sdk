@@ -10,9 +10,7 @@ tools that talk to a device. Everything here is MIT licensed, so anything can bu
 | [`megalink-proto`](crates/megalink-proto) | the protocol between a device and its clients: length-prefixed protobuf messages (keys, frames, screen text, apps, state) and the frame codec (changed rows, XOR with the previous frame, LZ4); no I/O |
 | [`pupin-engine`](crates/pupin-engine) | engines: small on-device services that each own one area (power, display, Wi-Fi, Bluetooth, sound) and that every UI, on the device or remote, calls the same way. The host they run in, the client UIs use, and each engine's typed API |
 | [`megalink`](crates/megalink) | command line for a device over USB debugging: `megalink key:right until:">Terminal" shot:screen.png`, `megalink call:test:ping`; `megalink --help` lists the steps and engine APIs |
-
-Coming next: a client core shared by desktop
-and phone apps, a desktop viewer and an offline simulator.
+| [`megalink-web`](crates/megalink-web) | local Linux companion for viewing the paired device in a browser |
 
 ## Use
 
@@ -36,6 +34,24 @@ megalink-viewer --wifi DEVICE_IP:7878
 
 Enter the eight-digit code shown on the CardputerZero. Select a paired device in Settings to
 revoke it. Wi-Fi sessions follow the device's screen and Wi-Fi idle settings.
+
+## Browser viewer
+
+On Linux, build `megalink-web` with `cargo build --locked -p megalink-web`. The device needs
+a daemon built with pupin-sdk v0.19.1 or newer.
+
+In the device's **megaLink Wi-Fi** settings, select **Pair for viewing**. Run the following
+commands on the laptop, using the address shown on the device in place of `192.168.1.42`.
+Enter the eight-digit code when the first command prompts.
+
+```sh
+./target/debug/megalink-web --pair 192.168.1.42:7878
+./target/debug/megalink-web 192.168.1.42:7878
+```
+
+Open the printed loopback URL. The companion uses a separate browser pairing and the page
+provides viewing only. Close the companion with Ctrl+C or let it exit after 20 seconds
+without frame requests. Revoke **Browser viewer** in device Settings to end its access.
 
 ## License
 
