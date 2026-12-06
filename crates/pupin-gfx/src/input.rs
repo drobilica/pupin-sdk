@@ -9,6 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,7 @@ struct Dev {
 /// The built-in keyboard and any other keyboard plugged in or paired, behind one epoll fd.
 pub struct Keyboard {
     epoll: OwnedFd,
+    virtual_path: Option<PathBuf>,
     devs: Vec<Dev>,
     grabbed: bool,
     shift: bool,
@@ -123,6 +125,17 @@ fn grab_fd(file: &File, on: bool) -> io::Result<()> {
 impl Keyboard {
     /// Opens and grabs every keyboard, so nothing else sees their keys.
     pub fn open() -> io::Result<Self> {
+        if let Some(dir) = crate::virtual_device::dir() {
+            let mut keyboard = Self::new()?;
+            let path = dir.join("keys").join(format!("{}.sock", std::process::id()));
+            let socket = UnixDatagram::bind(&path)?;
+            keyboard.virtual_path = Some(path.clone());
+            socket.set_nonblocking(true)?;
+            let file = File::from(OwnedFd::from(socket));
+            keyboard.watch(&file)?;
+            keyboard.devs.push(Dev { path, file, buf: Vec::new(), source: Source::Remote });
+            return Ok(keyboard);
+        }
         let paths = find();
         if paths.is_empty() {
             return Err(io::Error::other("no keyboard found"));
@@ -143,7 +156,7 @@ impl Keyboard {
     }
 
     fn new() -> io::Result<Keyboard> {
-        Ok(Keyboard { epoll: epoll()?, devs: Vec::new(), grabbed: false, shift: false, ctrl: false, alt: false, held: None, repeat_at: None, repeat_actions: false, tab: None, from: Source::Builtin, scan: None, scans: Vec::new() })
+        Ok(Keyboard { epoll: epoll()?, virtual_path: None, devs: Vec::new(), grabbed: false, shift: false, ctrl: false, alt: false, held: None, repeat_at: None, repeat_actions: false, tab: None, from: Source::Builtin, scan: None, scans: Vec::new() })
     }
 
     fn add(&mut self, path: PathBuf) -> io::Result<()> {
@@ -168,6 +181,7 @@ impl Keyboard {
 
     /// Picks up keyboards connected since the last call and drops the ones gone.
     pub fn rescan(&mut self) {
+        if self.virtual_path.is_some() { return; }
         let before = self.devs.len();
         self.devs.retain(|d| match (fs::metadata(&d.path), d.file.metadata()) {
             (Ok(a), Ok(b)) => a.ino() == b.ino(),
@@ -198,6 +212,7 @@ impl Keyboard {
     }
 
     pub fn grab(&mut self, on: bool) -> io::Result<()> {
+        if self.virtual_path.is_some() { return Ok(()); }
         self.grabbed = on;
         let mut first = Ok(());
         for d in &self.devs {
@@ -354,6 +369,14 @@ impl Keyboard {
         self.held = k.map(|k| (code, k, now, self.from));
         self.repeat_at = k.filter(|&key| repeats(code) || (self.repeat_actions && action_key(key))).map(|_| now + REPEAT_DELAY);
         k
+    }
+}
+
+impl Drop for Keyboard {
+    fn drop(&mut self) {
+        if let Some(path) = &self.virtual_path {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 

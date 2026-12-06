@@ -7,6 +7,7 @@ license = "MIT"
 description = "megaLink command line: drive a pupinOS device from a PC (keys, screen, text, apps, engines)"
 
 [dependencies]
+megalink-client = { path = "../megalink-client" }
 megalink-proto = { path = "../megalink-proto" }
 pupin-engine = { path = "../pupin-engine" }
 png = "0.17"

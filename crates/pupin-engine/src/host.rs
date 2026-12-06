@@ -179,6 +179,10 @@ impl Host {
         Ok(())
     }
 
+    pub fn stop_on_wake(&mut self, wake: Wake) {
+        self.stop = Some(wake);
+    }
+
     /// The user whose control always wins (the device UI); [`DEVICE_UID`] unless changed.
     pub fn set_device_uid(&mut self, uid: u32) {
         self.device_uid = uid;

@@ -1,0 +1,217 @@
+//! megaLink client connection, request framing and ADB tunnel lifetime.
+
+use megalink_proto::*;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::ops::ControlFlow;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+pub mod local;
+
+const SOCKET: &str = "/run/megalink/megalink.sock";
+
+pub struct Link {
+    stream: TcpStream,
+    reader: Reader,
+    next: u32,
+    forward: Option<(Option<String>, u16)>,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+        if let Some((serial, port)) = self.forward.take() {
+            let _ = adb(&serial)
+                .args(["forward", "--remove", &format!("tcp:{port}")])
+                .output();
+        }
+    }
+}
+
+fn adb(serial: &Option<String>) -> Command {
+    let mut c = Command::new("adb");
+    if let Some(s) = serial {
+        c.args(["-s", s]);
+    }
+    c
+}
+
+impl Link {
+    pub fn open(
+        serial: Option<String>,
+        connect: Option<String>,
+        client: &str,
+    ) -> Result<Link, String> {
+        let (addr, forward) = match connect {
+            Some(a) => (a, None),
+            None => {
+                let out = adb(&serial)
+                    .args(["forward", "tcp:0", &format!("localfilesystem:{SOCKET}")])
+                    .output()
+                    .map_err(|e| format!("adb: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "adb forward: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                let port: u16 = String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .parse()
+                    .map_err(|_| "adb forward gave no port".to_string())?;
+                (format!("127.0.0.1:{port}"), Some((serial, port)))
+            }
+        };
+        let mut stream = match TcpStream::connect(&addr) {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some((serial, port)) = &forward {
+                    let _ = adb(serial)
+                        .args(["forward", "--remove", &format!("tcp:{port}")])
+                        .output();
+                }
+                return Err(format!("{addr}: {e}"));
+            }
+        };
+        stream.set_nodelay(true).ok();
+        #[cfg(target_os = "linux")]
+        if forward.is_none()
+            && let Some(token) = local::read_token(stream.peer_addr().map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?
+        {
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .map_err(|e| e.to_string())?;
+            stream.write_all(&token).map_err(|e| e.to_string())?;
+        }
+
+        let mut link = Link {
+            stream,
+            reader: Reader::new(),
+            next: 0,
+            forward,
+        };
+        match link.ask(
+            Body::Hello(Hello {
+                version: VERSION,
+                caps: 0,
+                client: client.into(),
+            }),
+            Duration::from_secs(5),
+        )? {
+            Body::Welcome(_) => Ok(link),
+            other => Err(format!("no welcome: {}", describe(&other))),
+        }
+    }
+
+    pub fn send(&mut self, body: Body) -> Result<u32, String> {
+        self.next = self.next.wrapping_add(1).max(1);
+        let bytes = Envelope::new(self.next, body)
+            .to_wire()
+            .map_err(|e| e.to_string())?;
+        self.stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        self.stream
+            .write_all(&bytes)
+            .map_err(|e| format!("send: {e}"))?;
+        Ok(self.next)
+    }
+
+    pub fn receive(&mut self, timeout: Duration) -> Result<Option<Envelope>, String> {
+        self.read_wire(Instant::now() + timeout)
+    }
+
+    fn read_wire(&mut self, deadline: Instant) -> Result<Option<Envelope>, String> {
+        let mut buf = [0u8; 65536];
+        loop {
+            if let Some(message) = self.reader.next_message().map_err(|e| e.to_string())? {
+                return Ok(Some(message));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            self.stream
+                .set_read_timeout(Some(left))
+                .map_err(|e| e.to_string())?;
+            match self.stream.read(&mut buf) {
+                Ok(0) => return Err("the device closed the connection".into()),
+                Ok(count) => self.reader.push(&buf[..count]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(format!("receive: {e}")),
+            }
+        }
+    }
+
+    pub fn ask(&mut self, body: Body, timeout: Duration) -> Result<Body, String> {
+        let id = self.send(body)?;
+        let deadline = Instant::now() + timeout;
+        while let Some(message) = self.read_wire(deadline)? {
+            if message.id == id {
+                return message.body.ok_or_else(|| "empty reply".into());
+            }
+        }
+        Err("no answer from the device".into())
+    }
+
+    pub fn done(&mut self, body: Body, timeout: Duration) -> Result<(), String> {
+        match self.ask(body, timeout)? {
+            Body::Done(_) => Ok(()),
+            other => Err(describe(&other)),
+        }
+    }
+
+    pub fn engine_events(
+        &mut self,
+        deadline: Instant,
+        mut seen: impl FnMut(EngineEvent) -> ControlFlow<()>,
+    ) -> Result<(), String> {
+        while let Some(message) =
+            self.receive(deadline.saturating_duration_since(Instant::now()))?
+        {
+            if let (0, Some(Body::EngineEvent(event))) = (message.id, message.body)
+                && seen(event).is_break()
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn key(&mut self, name: &str, action: KeyAction) -> Result<(), String> {
+        self.done(
+            Body::Key(Key {
+                name: name.into(),
+                action: action as i32,
+            }),
+            Duration::from_secs(5),
+        )
+    }
+}
+
+pub fn describe(b: &Body) -> String {
+    match b {
+        Body::Failure(f) => {
+            let code = FailureCode::try_from(f.code)
+                .map(|c| format!("{c:?}"))
+                .unwrap_or_else(|_| f.code.to_string());
+            if f.message.is_empty() {
+                code
+            } else {
+                format!("{code}: {}", f.message)
+            }
+        }
+        other => format!("unexpected {other:?}"),
+    }
+}

@@ -1,14 +1,13 @@
 //! megalink: drive a pupinOS device from a PC over megaLink. MIT licensed.
 
 use megalink_proto::*;
+use megalink_client::{Link, describe};
 use pupin_engine::api::TextApi;
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::Read;
 use std::ops::ControlFlow;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-const SOCKET: &str = "/run/megalink/megalink.sock";
 /// How long a call that goes on after its reply, such as a Wi-Fi connect, is waited for.
 const PENDING_WAIT: Duration = Duration::from_secs(60);
 const USAGE: &str = "usage: megalink [-s SERIAL | --connect HOST:PORT] STEP...
@@ -34,135 +33,6 @@ steps:
   engines           list the device's engines
   call:ENGINE:WORDS call an engine, e.g. call:test:set 5 (megalink --help lists each API)
   watch:ENGINE:MS   print an engine's events for MS milliseconds";
-
-struct Link {
-    stream: TcpStream,
-    reader: Reader,
-    next: u32,
-    forward: Option<(Option<String>, u16)>,
-}
-
-impl Drop for Link {
-    fn drop(&mut self) {
-        if let Some((serial, port)) = self.forward.take() {
-            let _ = adb(&serial).args(["forward", "--remove", &format!("tcp:{port}")]).output();
-        }
-    }
-}
-
-fn adb(serial: &Option<String>) -> Command {
-    let mut c = Command::new("adb");
-    if let Some(s) = serial {
-        c.args(["-s", s]);
-    }
-    c
-}
-
-impl Link {
-    fn open(serial: Option<String>, connect: Option<String>) -> Result<Link, String> {
-        let (addr, forward) = match connect {
-            Some(a) => (a, None),
-            None => {
-                let out = adb(&serial).args(["forward", "tcp:0", &format!("localfilesystem:{SOCKET}")]).output().map_err(|e| format!("adb: {e}"))?;
-                if !out.status.success() {
-                    return Err(format!("adb forward: {}", String::from_utf8_lossy(&out.stderr).trim()));
-                }
-                let port: u16 = String::from_utf8_lossy(&out.stdout).trim().parse().map_err(|_| "adb forward gave no port".to_string())?;
-                (format!("127.0.0.1:{port}"), Some((serial, port)))
-            }
-        };
-        let stream = match TcpStream::connect(&addr) {
-            Ok(s) => s,
-            Err(e) => {
-                if let Some((serial, port)) = &forward {
-                    let _ = adb(serial).args(["forward", "--remove", &format!("tcp:{port}")]).output();
-                }
-                return Err(format!("{addr}: {e}"));
-            }
-        };
-        stream.set_nodelay(true).ok();
-        let mut link = Link { stream, reader: Reader::new(), next: 0, forward };
-        match link.ask(Body::Hello(Hello { version: VERSION, caps: 0, client: "megalink-cli".into() }), Duration::from_secs(5))? {
-            Body::Welcome(_) => Ok(link),
-            other => Err(format!("no welcome: {}", describe(&other))),
-        }
-    }
-
-    fn ask(&mut self, body: Body, timeout: Duration) -> Result<Body, String> {
-        self.next += 1;
-        let id = self.next;
-        let bytes = Envelope::new(id, body).to_wire().map_err(|e| e.to_string())?;
-        self.stream.write_all(&bytes).map_err(|e| format!("send: {e}"))?;
-        let deadline = Instant::now() + timeout;
-        let mut buf = [0u8; 65536];
-        loop {
-            while let Some(m) = self.reader.next_message().map_err(|e| e.to_string())? {
-                if m.id == id {
-                    return m.body.ok_or_else(|| "empty reply".to_string());
-                }
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err("no answer from the device".into());
-            }
-            self.stream.set_read_timeout(Some(left)).ok();
-            let n = self.stream.read(&mut buf).map_err(|e| match e.kind() {
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "no answer from the device".to_string(),
-                _ => format!("receive: {e}"),
-            })?;
-            if n == 0 {
-                return Err("the device closed the connection (is megaLink on? /usr/lib/pupinos/megalinkctl enable)".into());
-            }
-            self.reader.push(&buf[..n]);
-        }
-    }
-
-    fn done(&mut self, body: Body, timeout: Duration) -> Result<(), String> {
-        match self.ask(body, timeout)? {
-            Body::Done(_) => Ok(()),
-            other => Err(describe(&other)),
-        }
-    }
-
-    /// Hands each engine event to `seen` as it arrives, until `deadline` or until `seen` breaks.
-    fn engine_events(&mut self, deadline: Instant, mut seen: impl FnMut(EngineEvent) -> ControlFlow<()>) -> Result<(), String> {
-        let mut buf = [0u8; 65536];
-        loop {
-            while let Some(m) = self.reader.next_message().map_err(|e| e.to_string())? {
-                if let (0, Some(Body::EngineEvent(e))) = (m.id, m.body)
-                    && seen(e).is_break()
-                {
-                    return Ok(());
-                }
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(());
-            }
-            self.stream.set_read_timeout(Some(left)).ok();
-            match self.stream.read(&mut buf) {
-                Ok(0) => return Err("the device closed the connection".into()),
-                Ok(n) => self.reader.push(&buf[..n]),
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Ok(()),
-                Err(e) => return Err(format!("receive: {e}")),
-            }
-        }
-    }
-
-    fn key(&mut self, name: &str, action: KeyAction) -> Result<(), String> {
-        self.done(Body::Key(Key { name: name.into(), action: action as i32 }), Duration::from_secs(5))
-    }
-}
-
-fn describe(b: &Body) -> String {
-    match b {
-        Body::Failure(f) => {
-            let code = FailureCode::try_from(f.code).map(|c| format!("{c:?}")).unwrap_or_else(|_| f.code.to_string());
-            if f.message.is_empty() { code } else { format!("{code}: {}", f.message) }
-        }
-        other => format!("unexpected {other:?}"),
-    }
-}
 
 fn png(path: &str, frame: &[u8]) -> Result<(), String> {
     let file = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
@@ -389,7 +259,7 @@ fn main() -> ExitCode {
         eprintln!("megalink: {e}");
         return ExitCode::from(2);
     }
-    let mut link = match Link::open(serial, connect) {
+    let mut link = match Link::open(serial, connect, "megalink-cli") {
         Ok(l) => l,
         Err(e) => {
             eprintln!("megalink: {e}");

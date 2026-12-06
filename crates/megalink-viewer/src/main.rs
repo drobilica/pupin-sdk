@@ -1,0 +1,299 @@
+mod keyboard;
+mod layout;
+
+use megalink_client::{Link, describe};
+use megalink_proto::{Body, Decoder, FramePull, Key, KeyAction, Wake};
+use minifb::{InputCallback, Key as PcKey, MouseButton, MouseMode, Window, WindowOptions};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+use std::time::{Duration, Instant};
+
+const USAGE: &str =
+    "usage: megalink-viewer [-s SERIAL | --connect HOST:PORT] [--photo PNG | --bare]";
+
+struct Options {
+    serial: Option<String>,
+    address: Option<String>,
+    photo: Option<PathBuf>,
+}
+
+impl Options {
+    fn parse() -> Result<Option<Self>, String> {
+        let mut options = Self {
+            serial: None,
+            address: None,
+            photo: None,
+        };
+        let mut args = std::env::args().skip(1);
+        let mut bare = false;
+        while let Some(flag) = args.next() {
+            match flag.as_str() {
+                "-s" => options.serial = Some(args.next().ok_or(USAGE)?),
+                "--connect" => options.address = Some(args.next().ok_or(USAGE)?),
+                "--photo" => options.photo = Some(args.next().ok_or(USAGE)?.into()),
+                "--bare" => bare = true,
+                "-h" | "--help" => return Ok(None),
+                _ => return Err(USAGE.into()),
+            }
+        }
+        if options.serial.is_some() && options.address.is_some() || bare && options.photo.is_some()
+        {
+            return Err(USAGE.into());
+        }
+        if options.address.as_ref().is_some_and(|addr| {
+            !addr
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|addr| addr.ip().is_loopback())
+        }) {
+            return Err(
+                "--connect expects a numeric loopback address such as 127.0.0.1:7878".into(),
+            );
+        }
+        if !bare && options.photo.is_none() {
+            options.photo = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .map(|home| home.join(".cache/pupinrf/cardputerzero-front.png"))
+                .filter(|path| path.is_file());
+        }
+        Ok(Some(options))
+    }
+}
+
+#[derive(Default)]
+struct Latest {
+    sequence: u64,
+    pixels: Vec<u32>,
+    status: Option<String>,
+    stopped: bool,
+}
+
+fn session(
+    options: Options,
+    commands: mpsc::Receiver<Key>,
+    latest: &Mutex<Latest>,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let mut link = Link::open(options.serial, options.address, "megalink-viewer")?;
+    let _ = link.done(Body::Wake(Wake {}), Duration::from_secs(3));
+    let _ = link.done(
+        Body::Mirror(megalink_proto::Mirror { on: true }),
+        Duration::from_secs(3),
+    );
+    let mut decoder = Decoder::new();
+    let first_frame = Instant::now() + Duration::from_secs(5);
+    let mut pull = link.send(Body::FramePull(FramePull { full: true }))?;
+    while !stop.load(Ordering::Relaxed) {
+        if !decoder.synced() && Instant::now() >= first_frame {
+            return Err("no screen frame received".into());
+        }
+        for _ in 0..64 {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            match commands.try_recv() {
+                Ok(key) => {
+                    link.send(Body::Key(key))?;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+        let Some(message) = link.receive(Duration::from_millis(16))? else {
+            continue;
+        };
+        if message.id == pull {
+            let Some(Body::Frame(frame)) = message.body else {
+                return Err(message
+                    .body
+                    .as_ref()
+                    .map_or_else(|| "empty frame reply".into(), describe));
+            };
+            decoder.apply(&frame).map_err(|err| err.to_string())?;
+            {
+                let mut shared = latest.lock().map_err(|_| "viewer state unavailable")?;
+                shared.sequence = frame.seq;
+                shared.pixels.clear();
+                shared.pixels.extend(
+                    decoder
+                        .frame()
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|pixel| layout::rgb565(u16::from_le_bytes(*pixel))),
+                );
+            }
+            pull = link.send(Body::FramePull(FramePull { full: false }))?;
+        } else if let Some(body @ Body::Failure(_)) = message.body
+            && let Ok(mut shared) = latest.lock()
+        {
+            shared.status = Some(describe(&body));
+        }
+    }
+    Ok(())
+}
+
+fn send(commands: &mpsc::SyncSender<Key>, key: &str, action: KeyAction) -> Result<(), String> {
+    commands
+        .try_send(Key {
+            name: key.into(),
+            action: action as i32,
+        })
+        .map_err(|e| format!("keyboard: {e}"))
+}
+
+type Edges = Rc<RefCell<Vec<(PcKey, bool)>>>;
+
+struct KeyboardInput(Edges);
+
+impl InputCallback for KeyboardInput {
+    fn add_char(&mut self, _: u32) {}
+
+    fn set_key_state(&mut self, key: PcKey, down: bool) {
+        self.0.borrow_mut().push((key, down));
+    }
+}
+
+fn composed(name: &str) -> bool {
+    name.starts_with("char:") || name.starts_with("ctrl:") || name.starts_with("alt:")
+}
+
+fn run(options: Options) -> Result<(), String> {
+    let layout = layout::Layout::open(options.photo.as_deref()).map_err(|e| e.to_string())?;
+    let (width, height) = layout.size();
+    let mut window = Window::new("megaLink", width, height, WindowOptions::default())
+        .map_err(|e| e.to_string())?;
+    window.set_target_fps(60);
+    let edges = Edges::default();
+    window.set_input_callback(Box::new(KeyboardInput(edges.clone())));
+    let (commands, rx) = mpsc::sync_channel(128);
+    let latest = Arc::new(Mutex::new(Latest::default()));
+    let shared = latest.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let network_stop = stop.clone();
+    let network = std::thread::spawn(move || {
+        let result = session(options, rx, &shared, &network_stop);
+        if let Ok(mut latest) = shared.lock() {
+            latest.stopped = true;
+            latest.status = result.err();
+        }
+    });
+    let mut buffer = layout.background();
+    let mut sequence = 0;
+    let mut pressed: HashMap<PcKey, String> = HashMap::new();
+    let mut down = HashSet::new();
+    let mut mods = keyboard::Modifiers::default();
+    let mut mouse_down = false;
+    let mut mouse_key: Option<String> = None;
+    let result = (|| {
+        while window.is_open() {
+            {
+                let mut frame = latest.lock().map_err(|_| "viewer state unavailable")?;
+                if sequence != frame.sequence {
+                    sequence = frame.sequence;
+                    layout.place(&frame.pixels, &mut buffer);
+                }
+                if let Some(status) = frame.status.take() {
+                    if frame.stopped {
+                        return Err(status);
+                    }
+                    window.set_title(&format!("megaLink · {status}"));
+                }
+            }
+            window
+                .update_with_buffer(&buffer, width, height)
+                .map_err(|e| e.to_string())?;
+            if !window.is_active() {
+                for (_, key) in pressed.drain() {
+                    send(&commands, &key, KeyAction::Up)?;
+                }
+                if let Some(key) = mouse_key.take() {
+                    send(&commands, &key, KeyAction::Up)?;
+                }
+                mouse_down = false;
+                down.clear();
+                edges.borrow_mut().clear();
+                continue;
+            }
+            for (key, pressed_now) in edges.borrow_mut().drain(..) {
+                if !pressed_now {
+                    down.remove(&key);
+                    if let Some(name) = pressed.remove(&key) {
+                        send(&commands, &name, KeyAction::Up)?;
+                    }
+                    continue;
+                }
+                let modifier = |a, b| down.contains(&a) || down.contains(&b);
+                let name = keyboard::physical(
+                    key,
+                    modifier(PcKey::LeftShift, PcKey::RightShift),
+                    modifier(PcKey::LeftCtrl, PcKey::RightCtrl),
+                    modifier(PcKey::LeftAlt, PcKey::RightAlt),
+                );
+                if down.insert(key)
+                    && let Some(name) = name
+                {
+                    if composed(&name) {
+                        send(&commands, &name, KeyAction::Tap)?;
+                    } else {
+                        send(&commands, &name, KeyAction::Down)?;
+                        pressed.insert(key, name);
+                    }
+                }
+            }
+            let mouse = window.get_mouse_down(MouseButton::Left);
+            if mouse && !mouse_down {
+                mouse_key = window
+                    .get_unscaled_mouse_pos(MouseMode::Discard)
+                    .and_then(|(x, y)| layout.click(x as usize, y as usize))
+                    .and_then(|key| mods.apply(&key));
+                window.set_title(
+                    &mods
+                        .layer()
+                        .map_or_else(|| "megaLink".into(), |layer| format!("megaLink · {layer}")),
+                );
+                if let Some(key) = &mouse_key {
+                    if composed(key) {
+                        send(&commands, key, KeyAction::Tap)?;
+                        mouse_key = None;
+                    } else {
+                        send(&commands, key, KeyAction::Down)?;
+                    }
+                }
+            }
+            if !mouse
+                && mouse_down
+                && let Some(key) = mouse_key.take()
+            {
+                send(&commands, &key, KeyAction::Up)?;
+            }
+            mouse_down = mouse;
+        }
+        Ok(())
+    })();
+    stop.store(true, Ordering::Relaxed);
+    drop(commands);
+    let _ = network.join();
+    result
+}
+
+fn main() {
+    let result = match Options::parse() {
+        Ok(Some(options)) => run(options),
+        Ok(None) => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
+        eprintln!("megalink-viewer: {error}");
+        std::process::exit(1);
+    }
+}

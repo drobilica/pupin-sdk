@@ -15,6 +15,8 @@ pub mod fb;
 #[cfg(target_os = "linux")]
 pub mod input;
 #[cfg(target_os = "linux")]
+pub mod virtual_device;
+#[cfg(target_os = "linux")]
 pub mod screen_text;
 pub mod power;
 

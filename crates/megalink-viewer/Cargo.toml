@@ -1,0 +1,14 @@
+[package]
+name = "megalink-viewer"
+edition.workspace = true
+version.workspace = true
+repository.workspace = true
+license = "MIT"
+description = "Live megaLink screen and keyboard for the PC"
+
+[dependencies]
+megalink-client = { path = "../megalink-client" }
+megalink-proto = { path = "../megalink-proto" }
+pupin-gfx = { path = "../pupin-gfx", default-features = false }
+minifb = { version = "0.29", default-features = false, features = ["x11"] }
+png = "0.17"

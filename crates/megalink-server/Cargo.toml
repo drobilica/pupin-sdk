@@ -1,0 +1,17 @@
+[package]
+name = "megalink-server"
+edition.workspace = true
+version.workspace = true
+repository.workspace = true
+license = "MIT"
+description = "Shared megaLink server for Linux devices and simulation"
+
+[dependencies]
+libc = "0.2"
+megalink-proto = { path = "../megalink-proto" }
+pupin-gfx = { path = "../pupin-gfx", default-features = false }
+pupin-engine = { path = "../pupin-engine" }
+
+[dev-dependencies]
+pupin-engine = { path = "../pupin-engine", features = ["test-engine"] }
+prost = "0.14"

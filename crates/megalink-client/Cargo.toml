@@ -1,0 +1,13 @@
+[package]
+name = "megalink-client"
+edition.workspace = true
+version.workspace = true
+repository.workspace = true
+license = "MIT"
+description = "Shared megaLink client connection and framing"
+
+[dependencies]
+megalink-proto = { path = "../megalink-proto" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 pub const SOCKET_DIR: &str = "/run/pupin/engine";
 
 pub fn socket_path(engine: &str) -> PathBuf {
-    socket_in(Path::new(SOCKET_DIR), engine)
+    let directory = std::env::var_os("PUPIN_ENGINE_DIR").map(PathBuf::from).unwrap_or_else(|| SOCKET_DIR.into());
+    socket_in(&directory, engine)
 }
 
 pub fn socket_in(dir: &Path, engine: &str) -> PathBuf {

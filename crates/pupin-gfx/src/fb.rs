@@ -8,9 +8,13 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
+enum Output {
+    Device { file: File, path: PathBuf },
+    Virtual(PathBuf),
+}
+
 pub struct Framebuffer {
-    file: File,
-    device: PathBuf,
+    output: Output,
     stride: usize,
     prev: Canvas,
     full: bool,
@@ -18,6 +22,14 @@ pub struct Framebuffer {
 
 impl Framebuffer {
     pub fn open() -> io::Result<Self> {
+        if let Some(dir) = crate::virtual_device::dir() {
+            return Ok(Self {
+                output: Output::Virtual(dir),
+                stride: W as usize * 2,
+                prev: Canvas::new(),
+                full: true,
+            });
+        }
         for entry in fs::read_dir("/sys/class/graphics")?.flatten() {
             let dir = entry.path();
             let read = |f: &str| fs::read_to_string(dir.join(f)).map(|s| s.trim().to_string());
@@ -26,7 +38,7 @@ impl Framebuffer {
                 let name = entry.file_name().to_string_lossy().to_string();
                 let file = OpenOptions::new().read(true).write(true).open(format!("/dev/{name}"))?;
                 let stride = stride.parse().map_err(|_| io::Error::other("bad stride"))?;
-                return Ok(Framebuffer { file, device: dir.join("device"), stride, prev: Canvas::new(), full: true });
+                return Ok(Framebuffer { output: Output::Device { file, path: dir.join("device") }, stride, prev: Canvas::new(), full: true });
             }
         }
         Err(io::Error::other("no 320x170 16 bpp framebuffer"))
@@ -35,8 +47,9 @@ impl Framebuffer {
     /// Powers the panel up and re-initialises the ST7789 (it can lose its state; the kernel
     /// cannot tell). Keeps the framebuffer contents and takes about 0.25 s.
     pub fn reset_panel(&self) -> io::Result<()> {
-        let on = unblank(&self.file);
-        let reset = fs::write(self.device.join("reset"), "1");
+        let Output::Device { file, path } = &self.output else { return Ok(()) };
+        let on = unblank(file);
+        let reset = fs::write(path.join("reset"), "1");
         on.and(reset)
     }
 
@@ -48,14 +61,26 @@ impl Framebuffer {
     /// Writes the rows that differ from the last frame; returns how many were sent.
     pub fn present(&mut self, canvas: &Canvas) -> io::Result<i32> {
         let runs = if self.full { vec![(0, H)] } else { canvas.changed_rows(&self.prev) };
-        self.full = false;
         let mut scratch = Vec::new();
         let mut rows = 0;
-        for (y0, n) in runs {
-            let bytes = encode_rows(canvas, y0, n, self.stride, &mut scratch);
-            self.file.write_all_at(bytes, y0 as u64 * self.stride as u64)?;
-            rows += n;
+        match &self.output {
+            Output::Device { file, .. } => {
+                for (y0, n) in runs {
+                    let bytes = encode_rows(canvas, y0, n, self.stride, &mut scratch);
+                    file.write_all_at(bytes, y0 as u64 * self.stride as u64)?;
+                    rows += n;
+                }
+            }
+            Output::Virtual(dir) if !runs.is_empty() => {
+                let bytes = encode_rows(canvas, 0, H, self.stride, &mut scratch);
+                let temporary = dir.join(format!("frame.{}.tmp", std::process::id()));
+                fs::write(&temporary, bytes)?;
+                fs::rename(temporary, dir.join("frame.rgb565"))?;
+                rows = H;
+            }
+            Output::Virtual(_) => {}
         }
+        self.full = false;
         self.prev.px.copy_from_slice(&canvas.px);
         Ok(rows)
     }
