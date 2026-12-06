@@ -7,6 +7,7 @@ license = "MIT"
 description = "Shared megaLink client connection and framing"
 
 [dependencies]
+megalink-secure = { path = "../megalink-secure" }
 megalink-proto = { path = "../megalink-proto" }
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -1,7 +1,7 @@
 //! megalink: drive a pupinOS device from a PC over megaLink. MIT licensed.
 
-use megalink_proto::*;
 use megalink_client::{Link, describe};
+use megalink_proto::*;
 use pupin_engine::api::TextApi;
 use std::io::Read;
 use std::ops::ControlFlow;
@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 
 /// How long a call that goes on after its reply, such as a Wi-Fi connect, is waited for.
 const PENDING_WAIT: Duration = Duration::from_secs(60);
-const USAGE: &str = "usage: megalink [-s SERIAL | --connect HOST:PORT] STEP...
+const USAGE: &str = "usage: megalink [-s SERIAL | --connect HOST:PORT | --wifi HOST:PORT] STEP...
+       megalink --pair HOST:PORT [--name NAME]
 
-Reaches the device through USB debugging (adb forward) unless --connect is given.
+Uses USB debugging by default. Use --connect for a local simulator and --wifi for a paired device.
 
 steps:
   key:NAME          tap a key (up down left right enter esc back tab help, char:x, ctrl:c,
@@ -50,7 +51,9 @@ fn png(path: &str, frame: &[u8]) -> Result<(), String> {
         })
         .collect();
     let mut w = enc.write_header().map_err(|e| format!("{path}: {e}"))?;
-    w.write_image_data(&rgb).and_then(|_| w.finish()).map_err(|e| format!("{path}: {e}"))
+    w.write_image_data(&rgb)
+        .and_then(|_| w.finish())
+        .map_err(|e| format!("{path}: {e}"))
 }
 
 /// Splits `until:TEXT[:MS]`; a trailing number that does not fit is an error, not text.
@@ -67,13 +70,29 @@ fn until_arg(arg: &str) -> Result<(&str, u32), String> {
 /// Catches typos before anything is sent to the device.
 fn check(s: &str) -> Result<(), String> {
     let (cmd, arg) = s.split_once(':').map_or((s, ""), |(c, a)| (c, a));
-    let need = |ok: bool, what: &str| if ok { Ok(()) } else { Err(format!("{s:?}: {what}")) };
+    let need = |ok: bool, what: &str| {
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("{s:?}: {what}"))
+        }
+    };
     match cmd {
         "key" | "down" | "up" | "start" => need(!arg.is_empty(), "needs a value"),
         "type" | "text" | "state" | "apps" | "stop" | "wake" | "engines" => Ok(()),
-        "call" => engine_arg(arg, "call:ENGINE:WORDS").and_then(|(api, words)| api.parse(words)).map(drop).map_err(|e| format!("{s:?}: {e}")),
-        "watch" => engine_arg(arg, "watch:ENGINE:MS").and_then(|(_, t)| ms(t)).map(drop).map_err(|e| format!("{s:?}: {e}")),
-        "long" => need(arg.rsplit_once(':').is_some_and(|(_, t)| t.parse::<u64>().is_ok()), "long:NAME:MS"),
+        "call" => engine_arg(arg, "call:ENGINE:WORDS")
+            .and_then(|(api, words)| api.parse(words))
+            .map(drop)
+            .map_err(|e| format!("{s:?}: {e}")),
+        "watch" => engine_arg(arg, "watch:ENGINE:MS")
+            .and_then(|(_, t)| ms(t))
+            .map(drop)
+            .map_err(|e| format!("{s:?}: {e}")),
+        "long" => need(
+            arg.rsplit_once(':')
+                .is_some_and(|(_, t)| t.parse::<u64>().is_ok()),
+            "long:NAME:MS",
+        ),
         "shot" => need(!arg.is_empty(), "shot:FILE.png"),
         "until" => until_arg(arg).map(|_| ()),
         "settle" => need(arg.is_empty() || arg.parse::<u32>().is_ok(), "settle[:MS]"),
@@ -86,12 +105,15 @@ fn check(s: &str) -> Result<(), String> {
 /// `ENGINE:REST` as the engine's text API and the rest.
 fn engine_arg<'a>(arg: &'a str, form: &str) -> Result<(&'static dyn TextApi, &'a str), String> {
     let (engine, rest) = arg.split_once(':').ok_or(form)?;
-    let api = pupin_engine::api::text(engine).ok_or_else(|| format!("no API known for engine {engine:?}"))?;
+    let api = pupin_engine::api::text(engine)
+        .ok_or_else(|| format!("no API known for engine {engine:?}"))?;
     Ok((api, rest))
 }
 
 fn ms(s: &str) -> Result<Duration, String> {
-    s.parse::<u64>().map(Duration::from_millis).map_err(|_| format!("not milliseconds: {s:?}"))
+    s.parse::<u64>()
+        .map(Duration::from_millis)
+        .map_err(|_| format!("not milliseconds: {s:?}"))
 }
 
 fn step(link: &mut Link, s: &str) -> Result<(), String> {
@@ -123,7 +145,10 @@ fn step(link: &mut Link, s: &str) -> Result<(), String> {
             if arg.is_empty() {
                 return Err("shot:FILE.png".into());
             }
-            match link.ask(Body::FramePull(FramePull { full: true }), Duration::from_secs(5))? {
+            match link.ask(
+                Body::FramePull(FramePull { full: true }),
+                Duration::from_secs(5),
+            )? {
                 Body::Frame(f) => {
                     let mut d = Decoder::new();
                     d.apply(&f).map_err(|e| e.to_string())?;
@@ -134,12 +159,29 @@ fn step(link: &mut Link, s: &str) -> Result<(), String> {
         }
         "until" => {
             let (text, t) = until_arg(arg)?;
-            link.done(Body::Until(Until { text: text.into(), timeout_ms: t }), Duration::from_millis(u64::from(t) + 5000))
+            link.done(
+                Body::Until(Until {
+                    text: text.into(),
+                    timeout_ms: t,
+                }),
+                Duration::from_millis(u64::from(t) + 5000),
+            )
         }
         "settle" => {
-            let quiet: u32 = if arg.is_empty() { 50 } else { arg.parse().map_err(|_| format!("not milliseconds: {arg:?}"))? };
+            let quiet: u32 = if arg.is_empty() {
+                50
+            } else {
+                arg.parse()
+                    .map_err(|_| format!("not milliseconds: {arg:?}"))?
+            };
             let timeout = quiet.saturating_add(10_000);
-            link.done(Body::Settle(Settle { quiet_ms: quiet, timeout_ms: timeout }), Duration::from_millis(u64::from(timeout) + 5000))
+            link.done(
+                Body::Settle(Settle {
+                    quiet_ms: quiet,
+                    timeout_ms: timeout,
+                }),
+                Duration::from_millis(u64::from(timeout) + 5000),
+            )
         }
         "wait" => {
             std::thread::sleep(ms(arg)?);
@@ -147,8 +189,17 @@ fn step(link: &mut Link, s: &str) -> Result<(), String> {
         }
         "state" => match link.ask(Body::StatePull(StatePull {}), Duration::from_secs(5))? {
             Body::State(st) => {
-                let fg = if st.foreground.is_empty() { "home" } else { &st.foreground };
-                println!("foreground {fg}, screen {}, {}, mirror {}", if st.screen_on { "on" } else { "off" }, if st.locked { "locked" } else { "unlocked" }, if st.mirror { "on" } else { "off" });
+                let fg = if st.foreground.is_empty() {
+                    "home"
+                } else {
+                    &st.foreground
+                };
+                println!(
+                    "foreground {fg}, screen {}, {}, mirror {}",
+                    if st.screen_on { "on" } else { "off" },
+                    if st.locked { "locked" } else { "unlocked" },
+                    if st.mirror { "on" } else { "off" }
+                );
                 Ok(())
             }
             other => Err(describe(&other)),
@@ -156,16 +207,27 @@ fn step(link: &mut Link, s: &str) -> Result<(), String> {
         "apps" => match link.ask(Body::AppsPull(AppsPull {}), Duration::from_secs(5))? {
             Body::Apps(a) => {
                 for app in a.apps {
-                    println!("{}\t{}{}", app.id, app.name, if app.running { "\t(running)" } else { "" });
+                    println!(
+                        "{}\t{}{}",
+                        app.id,
+                        app.name,
+                        if app.running { "\t(running)" } else { "" }
+                    );
                 }
                 Ok(())
             }
             other => Err(describe(&other)),
         },
-        "start" => link.done(Body::AppStart(AppStart { id: arg.into() }), Duration::from_secs(5)),
+        "start" => link.done(
+            Body::AppStart(AppStart { id: arg.into() }),
+            Duration::from_secs(5),
+        ),
         "stop" => link.done(Body::AppStop(AppStop {}), Duration::from_secs(5)),
         "mirror" => match arg {
-            "on" | "off" => link.done(Body::Mirror(Mirror { on: arg == "on" }), Duration::from_secs(5)),
+            "on" | "off" => link.done(
+                Body::Mirror(Mirror { on: arg == "on" }),
+                Duration::from_secs(5),
+            ),
             _ => Err("mirror:on or mirror:off".into()),
         },
         "wake" => link.done(Body::Wake(Wake {}), Duration::from_secs(5)),
@@ -181,12 +243,26 @@ fn step(link: &mut Link, s: &str) -> Result<(), String> {
             let mut data = api.parse(words)?;
             if api.input(&data, String::new()).is_some() {
                 let mut input = String::new();
-                std::io::stdin().read_to_string(&mut input).map_err(|e| format!("stdin: {e}"))?;
+                std::io::stdin()
+                    .read_to_string(&mut input)
+                    .map_err(|e| format!("stdin: {e}"))?;
                 data = api.input(&data, input).unwrap_or(data);
             }
             let control = api.needs_control(&data);
-            link.done(Body::EngineWatch(EngineWatch { engine: api.engine().into() }), Duration::from_secs(5))?;
-            let reply = match link.ask(Body::EngineCall(EngineCall { engine: api.engine().into(), data: data.clone(), control }), Duration::from_secs(10))? {
+            link.done(
+                Body::EngineWatch(EngineWatch {
+                    engine: api.engine().into(),
+                }),
+                Duration::from_secs(5),
+            )?;
+            let reply = match link.ask(
+                Body::EngineCall(EngineCall {
+                    engine: api.engine().into(),
+                    data: data.clone(),
+                    control,
+                }),
+                Duration::from_secs(10),
+            )? {
                 Body::EngineReply(r) => r.data,
                 other => return Err(describe(&other)),
             };
@@ -194,7 +270,11 @@ fn step(link: &mut Link, s: &str) -> Result<(), String> {
             if !api.pending(&data, &reply) {
                 return Ok(());
             }
-            let mut outcome = Err(format!("no answer from {} within {} s", api.engine(), PENDING_WAIT.as_secs()));
+            let mut outcome = Err(format!(
+                "no answer from {} within {} s",
+                api.engine(),
+                PENDING_WAIT.as_secs()
+            ));
             link.engine_events(Instant::now() + PENDING_WAIT, |e| {
                 if e.engine != api.engine() {
                     return ControlFlow::Continue(());
@@ -215,7 +295,12 @@ fn step(link: &mut Link, s: &str) -> Result<(), String> {
         "watch" => {
             let (api, ms_text) = engine_arg(arg, "watch:ENGINE:MS")?;
             let until = Instant::now() + ms(ms_text)?;
-            link.done(Body::EngineWatch(EngineWatch { engine: api.engine().into() }), Duration::from_secs(5))?;
+            link.done(
+                Body::EngineWatch(EngineWatch {
+                    engine: api.engine().into(),
+                }),
+                Duration::from_secs(5),
+            )?;
             link.engine_events(until, |e| {
                 if e.engine == api.engine() {
                     println!("{}", api.event(&e.data));
@@ -229,17 +314,14 @@ fn step(link: &mut Link, s: &str) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
-    let (mut serial, mut connect) = (None, None);
+    let (mut serial, mut connect, mut wifi, mut pair, mut name) = (None, None, None, None, None);
     while let Some(a) = args.peek() {
-        match a.as_str() {
-            "-s" => {
-                args.next();
-                serial = args.next();
-            }
-            "--connect" => {
-                args.next();
-                connect = args.next();
-            }
+        let destination = match a.as_str() {
+            "-s" => &mut serial,
+            "--connect" => &mut connect,
+            "--wifi" => &mut wifi,
+            "--pair" => &mut pair,
+            "--name" => &mut name,
             "-h" | "--help" => {
                 println!("{USAGE}\n\nengine APIs:");
                 for api in pupin_engine::api::all() {
@@ -248,7 +330,52 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             _ => break,
+        };
+        args.next();
+        let Some(arg) = args.next() else {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        };
+        *destination = Some(arg);
+    }
+    if [
+        serial.is_some(),
+        connect.is_some(),
+        wifi.is_some(),
+        pair.is_some(),
+    ]
+    .into_iter()
+    .filter(|set| *set)
+    .count()
+        > 1
+        || name.is_some() && pair.is_none()
+    {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    if let Some(address) = pair {
+        if args.next().is_some() {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
         }
+        eprintln!("Enter the eight-digit code shown on the CardputerZero.");
+        let mut code = zeroize::Zeroizing::new(String::new());
+        let result = std::io::stdin()
+            .read_line(&mut code)
+            .map_err(|err| err.to_string())
+            .and_then(|_| {
+                megalink_client::pair_wifi(&address, code.trim(), name.as_deref().unwrap_or("PC"))
+            });
+        return match result {
+            Ok(()) => {
+                println!("Paired with {address}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("megalink: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let steps: Vec<String> = args.collect();
     if steps.is_empty() {
@@ -259,14 +386,23 @@ fn main() -> ExitCode {
         eprintln!("megalink: {e}");
         return ExitCode::from(2);
     }
-    let mut link = match Link::open(serial, connect, "megalink-cli") {
+    let connection = if let Some(address) = wifi {
+        Link::open_wifi(&address, "megalink-cli")
+    } else {
+        Link::open(serial, connect, "megalink-cli")
+    };
+    let mut link = match connection {
         Ok(l) => l,
         Err(e) => {
             eprintln!("megalink: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let keys = steps.iter().any(|s| ["key:", "down:", "up:", "long:", "type:"].iter().any(|p| s.starts_with(p)));
+    let keys = steps.iter().any(|s| {
+        ["key:", "down:", "up:", "long:", "type:"]
+            .iter()
+            .any(|p| s.starts_with(p))
+    });
     if keys && let Err(e) = step(&mut link, "wake") {
         eprintln!("megalink: wake: {e}");
     }

@@ -21,13 +21,18 @@ fn serve_test_engine(dir: &std::path::Path) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let mut host = Host::new();
         host.exit_when_idle(Duration::from_millis(100));
-        host.serve(listener, Box::new(TestEngine::default())).unwrap();
+        host.serve(listener, Box::new(TestEngine::default()))
+            .unwrap();
         host.run().unwrap();
     })
 }
 
 fn call(op: Op, control: bool) -> EngineCall {
-    EngineCall { engine: "test".into(), data: test::call(op), control }
+    EngineCall {
+        engine: "test".into(),
+        data: test::call(op),
+        control,
+    }
 }
 
 /// Everything the links deliver until `count` deliveries arrived.
@@ -55,16 +60,42 @@ fn calls_reach_the_engine_and_events_reach_every_watcher() {
     let mut links = EngineLinks::in_dir(&dir);
     assert_eq!(links.names(), ["test"]);
 
-    assert!(links.watch(1, 10, "test").is_empty(), "the first watch waits for the engine");
+    assert!(
+        links.watch(1, 10, "test").is_empty(),
+        "the first watch waits for the engine"
+    );
     let done = receive(&mut links, 1);
-    assert!(matches!(done[..], [Delivery { token: 1, id: 10, body: Body::Done(_) }]));
+    assert!(matches!(
+        done[..],
+        [Delivery {
+            token: 1,
+            id: 10,
+            body: Body::Done(_)
+        }]
+    ));
     let second = links.watch(2, 20, "test");
-    assert!(matches!(second[..], [Delivery { token: 2, id: 20, body: Body::Done(_) }]), "later watchers are added at once");
+    assert!(
+        matches!(
+            second[..],
+            [Delivery {
+                token: 2,
+                id: 20,
+                body: Body::Done(_)
+            }]
+        ),
+        "later watchers are added at once"
+    );
 
     assert!(links.call(3, 30, call(Op::Ping(Ping {}), false)).is_empty());
     let pong = receive(&mut links, 1);
     match &pong[..] {
-        [Delivery { token: 3, id: 30, body: Body::EngineReply(r) }] => assert_eq!(Reply::decode(r.data.as_slice()).unwrap().pong, "pong"),
+        [
+            Delivery {
+                token: 3,
+                id: 30,
+                body: Body::EngineReply(r),
+            },
+        ] => assert_eq!(Reply::decode(r.data.as_slice()).unwrap().pong, "pong"),
         other => panic!("{other:?}"),
     }
 
@@ -91,9 +122,15 @@ fn refusals_come_back_to_the_caller() {
     let dir = engine_dir("refuse");
     let mut links = EngineLinks::in_dir(&dir);
     let missing = links.call(1, 5, call(Op::Ping(Ping {}), false));
-    assert_eq!(missing.iter().map(failure_code).collect::<Vec<_>>(), [Some(FailureCode::NotFound)]);
+    assert_eq!(
+        missing.iter().map(failure_code).collect::<Vec<_>>(),
+        [Some(FailureCode::NotFound)]
+    );
     let bad = links.watch(1, 6, "../etc");
-    assert_eq!(bad.iter().map(failure_code).collect::<Vec<_>>(), [Some(FailureCode::BadRequest)]);
+    assert_eq!(
+        bad.iter().map(failure_code).collect::<Vec<_>>(),
+        [Some(FailureCode::BadRequest)]
+    );
 }
 
 #[test]
@@ -104,7 +141,14 @@ fn a_vanished_engine_answers_what_was_waiting() {
     assert!(links.call(1, 7, call(Op::Ping(Ping {}), false)).is_empty());
     drop(listener.accept().unwrap());
     let got = receive(&mut links, 1);
-    assert!(matches!(got[..], [Delivery { token: 1, id: 7, .. }]));
+    assert!(matches!(
+        got[..],
+        [Delivery {
+            token: 1,
+            id: 7,
+            ..
+        }]
+    ));
     assert_eq!(failure_code(&got[0]), Some(FailureCode::Unknown));
     assert!(links.fds().is_empty());
 }

@@ -2,14 +2,34 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::{Arc, atomic::AtomicBool};
 use std::time::{Duration, Instant};
 
-pub trait Connection: Read + Write + AsRawFd {}
+pub trait Connection: Read + Write + AsRawFd + Send {}
 
-impl<T: Read + Write + AsRawFd> Connection for T {}
+impl<T: Read + Write + AsRawFd + Send> Connection for T {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Local,
+    View,
+    Control,
+}
+
+pub struct Accepted {
+    pub stream: Box<dyn Connection>,
+    pub access: Access,
+    pub enabled: Option<Arc<AtomicBool>>,
+}
 
 pub trait Listener: AsRawFd {
-    fn accept(&self) -> io::Result<Option<Box<dyn Connection>>>;
+    fn accept(&self) -> io::Result<Option<Accepted>>;
+    fn keep_alive(&self, _now: Instant) -> bool {
+        false
+    }
+    fn deadline(&self, _now: Instant) -> Option<Instant> {
+        None
+    }
 }
 
 fn peer_uid(stream: &UnixStream) -> Option<u32> {
@@ -33,7 +53,7 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
 }
 
 impl Listener for UnixListener {
-    fn accept(&self) -> io::Result<Option<Box<dyn Connection>>> {
+    fn accept(&self) -> io::Result<Option<Accepted>> {
         loop {
             let (stream, _) = self.accept()?;
             // SAFETY: getuid has no preconditions.
@@ -41,7 +61,11 @@ impl Listener for UnixListener {
             if peer_uid(&stream).is_some_and(|peer| peer == 0 || peer == uid)
                 && stream.set_nonblocking(true).is_ok()
             {
-                return Ok(Some(Box::new(stream)));
+                return Ok(Some(Accepted {
+                    stream: Box::new(stream),
+                    access: Access::Local,
+                    enabled: None,
+                }));
             }
         }
     }
@@ -79,7 +103,7 @@ impl AsRawFd for LocalTcp {
 }
 
 impl Listener for LocalTcp {
-    fn accept(&self) -> io::Result<Option<Box<dyn Connection>>> {
+    fn accept(&self) -> io::Result<Option<Accepted>> {
         let (mut stream, _) = self.listener.accept()?;
         if let Some(token) = &self.token
             && !local_token(&mut stream, token)
@@ -88,7 +112,11 @@ impl Listener for LocalTcp {
         }
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
-        Ok(Some(Box::new(stream)))
+        Ok(Some(Accepted {
+            stream: Box::new(stream),
+            access: Access::Local,
+            enabled: None,
+        }))
     }
 }
 

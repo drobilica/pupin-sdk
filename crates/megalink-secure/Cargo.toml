@@ -1,0 +1,16 @@
+[package]
+name = "megalink-secure"
+edition.workspace = true
+version.workspace = true
+repository.workspace = true
+license = "MIT"
+description = "Authenticated Wi-Fi sessions for megaLink"
+
+[dependencies]
+opaque-ke = { version = "4.0.1", default-features = false, features = ["ristretto255", "argon2"] }
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
+rand = "0.8.5"
+hkdf = "0.12"
+sha2 = "0.10"
+zeroize = "1"
+libc = "0.2"

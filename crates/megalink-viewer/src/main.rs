@@ -15,12 +15,12 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-const USAGE: &str =
-    "usage: megalink-viewer [-s SERIAL | --connect HOST:PORT] [--photo PNG | --bare]";
+const USAGE: &str = "usage: megalink-viewer [-s SERIAL | --connect HOST:PORT | --wifi HOST:PORT] [--photo PNG | --bare]";
 
 struct Options {
     serial: Option<String>,
     address: Option<String>,
+    wifi: Option<String>,
     photo: Option<PathBuf>,
 }
 
@@ -29,6 +29,7 @@ impl Options {
         let mut options = Self {
             serial: None,
             address: None,
+            wifi: None,
             photo: None,
         };
         let mut args = std::env::args().skip(1);
@@ -37,13 +38,23 @@ impl Options {
             match flag.as_str() {
                 "-s" => options.serial = Some(args.next().ok_or(USAGE)?),
                 "--connect" => options.address = Some(args.next().ok_or(USAGE)?),
+                "--wifi" => options.wifi = Some(args.next().ok_or(USAGE)?),
                 "--photo" => options.photo = Some(args.next().ok_or(USAGE)?.into()),
                 "--bare" => bare = true,
                 "-h" | "--help" => return Ok(None),
                 _ => return Err(USAGE.into()),
             }
         }
-        if options.serial.is_some() && options.address.is_some() || bare && options.photo.is_some()
+        if [
+            options.serial.is_some(),
+            options.address.is_some(),
+            options.wifi.is_some(),
+        ]
+        .into_iter()
+        .filter(|set| *set)
+        .count()
+            > 1
+            || bare && options.photo.is_some()
         {
             return Err(USAGE.into());
         }
@@ -80,12 +91,19 @@ fn session(
     latest: &Mutex<Latest>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
-    let mut link = Link::open(options.serial, options.address, "megalink-viewer")?;
-    let _ = link.done(Body::Wake(Wake {}), Duration::from_secs(3));
-    let _ = link.done(
-        Body::Mirror(megalink_proto::Mirror { on: true }),
-        Duration::from_secs(3),
-    );
+    let wifi = options.wifi.is_some();
+    let mut link = if let Some(address) = options.wifi {
+        Link::open_wifi(&address, "megalink-viewer")?
+    } else {
+        Link::open(options.serial, options.address, "megalink-viewer")?
+    };
+    if !wifi {
+        let _ = link.done(Body::Wake(Wake {}), Duration::from_secs(3));
+        let _ = link.done(
+            Body::Mirror(megalink_proto::Mirror { on: true }),
+            Duration::from_secs(3),
+        );
+    }
     let mut decoder = Decoder::new();
     let first_frame = Instant::now() + Duration::from_secs(5);
     let mut pull = link.send(Body::FramePull(FramePull { full: true }))?;
@@ -284,6 +302,11 @@ fn run(options: Options) -> Result<(), String> {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: set before opening X11 or starting any threads. Input uses raw key edges.
+    unsafe {
+        std::env::set_var("XMODIFIERS", "@im=none");
+    }
     let result = match Options::parse() {
         Ok(Some(options)) => run(options),
         Ok(None) => {

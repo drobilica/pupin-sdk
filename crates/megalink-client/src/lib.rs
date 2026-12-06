@@ -2,7 +2,7 @@
 
 use megalink_proto::*;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::ops::ControlFlow;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -13,15 +13,82 @@ pub mod local;
 const SOCKET: &str = "/run/megalink/megalink.sock";
 
 pub struct Link {
-    stream: TcpStream,
+    stream: Transport,
     reader: Reader,
     next: u32,
     forward: Option<(Option<String>, u16)>,
 }
 
+enum Transport {
+    Plain(TcpStream),
+    Wifi(Box<megalink_secure::SecureStream>),
+}
+
+impl Transport {
+    fn socket(&self) -> &TcpStream {
+        match self {
+            Self::Plain(socket) => socket,
+            Self::Wifi(stream) => stream.socket(),
+        }
+    }
+}
+
+impl Read for Transport {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(socket) => socket.read(buf),
+            Self::Wifi(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for Transport {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(socket) => socket.write(buf),
+            Self::Wifi(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(socket) => socket.flush(),
+            Self::Wifi(stream) => stream.flush(),
+        }
+    }
+}
+
+fn wifi_socket(address: &str) -> Result<TcpStream, String> {
+    let addresses: Vec<_> = address
+        .to_socket_addrs()
+        .map_err(|e| format!("{address}: {e}"))?
+        .take(4)
+        .collect();
+    let mut last = None;
+    for socket in addresses {
+        match TcpStream::connect_timeout(&socket, Duration::from_secs(3)) {
+            Ok(socket) => return Ok(socket),
+            Err(err) => last = Some(err),
+        }
+    }
+    Err(format!(
+        "{address}: {}",
+        last.map_or_else(|| "no address".into(), |err| err.to_string())
+    ))
+}
+
+pub fn pair_wifi(address: &str, code: &str, name: &str) -> Result<(), String> {
+    let store = megalink_secure::store::Store::client().map_err(|e| e.to_string())?;
+    let identity = store.identity().map_err(|e| e.to_string())?;
+    megalink_secure::pair_client(wifi_socket(address)?, &identity, code, name, |pin| {
+        store.save_pin(address, &pin)
+    })
+    .map_err(|e| e.to_string())
+}
+
 impl Drop for Link {
     fn drop(&mut self) {
-        let _ = self.stream.shutdown(Shutdown::Both);
+        let _ = self.stream.socket().shutdown(Shutdown::Both);
         if let Some((serial, port)) = self.forward.take() {
             let _ = adb(&serial)
                 .args(["forward", "--remove", &format!("tcp:{port}")])
@@ -87,7 +154,27 @@ impl Link {
             stream.write_all(&token).map_err(|e| e.to_string())?;
         }
 
-        let mut link = Link {
+        Self::hello(Transport::Plain(stream), forward, client)
+    }
+
+    pub fn open_wifi(address: &str, client: &str) -> Result<Self, String> {
+        let store = megalink_secure::store::Store::client().map_err(|e| e.to_string())?;
+        let peer = store
+            .pin(address)
+            .map_err(|e| e.to_string())?
+            .ok_or("pair this address first with megalink --pair")?;
+        let identity = store.identity().map_err(|e| e.to_string())?;
+        let stream = megalink_secure::connect_client(wifi_socket(address)?, &identity, &peer)
+            .map_err(|e| e.to_string())?;
+        Self::hello(Transport::Wifi(Box::new(stream)), None, client)
+    }
+
+    fn hello(
+        stream: Transport,
+        forward: Option<(Option<String>, u16)>,
+        client: &str,
+    ) -> Result<Self, String> {
+        let mut link = Self {
             stream,
             reader: Reader::new(),
             next: 0,
@@ -112,10 +199,12 @@ impl Link {
             .to_wire()
             .map_err(|e| e.to_string())?;
         self.stream
+            .socket()
             .set_write_timeout(Some(Duration::from_secs(5)))
             .map_err(|e| e.to_string())?;
         self.stream
             .write_all(&bytes)
+            .and_then(|()| self.stream.flush())
             .map_err(|e| format!("send: {e}"))?;
         Ok(self.next)
     }
@@ -135,6 +224,7 @@ impl Link {
                 return Ok(None);
             }
             self.stream
+                .socket()
                 .set_read_timeout(Some(left))
                 .map_err(|e| e.to_string())?;
             match self.stream.read(&mut buf) {

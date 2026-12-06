@@ -6,7 +6,11 @@ repository.workspace = true
 license = "MIT"
 description = "Shared megaLink server for Linux devices and simulation"
 
+[features]
+secure = ["dep:megalink-secure"]
+
 [dependencies]
+megalink-secure = { path = "../megalink-secure", optional = true }
 libc = "0.2"
 megalink-proto = { path = "../megalink-proto" }
 pupin-gfx = { path = "../pupin-gfx", default-features = false }

@@ -267,13 +267,13 @@ pub fn run() -> io::Result<()> {
     let mut ui = Ui::start(&options, &dir.0)?;
     let shell = SocketAddr::from_pathname(dir.0.join("control.sock"))?;
     let mut server = Server::new(
-        listener,
         screen,
         keyboard,
         shell,
         &dir.0.join("engines"),
         "pupin simulator".into(),
     );
+    server.listen(listener);
     println!("{address}");
     server.run(Some(signals.as_raw_fd()))?;
     if let Some(status) = ui.0.try_wait()? {

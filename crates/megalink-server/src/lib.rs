@@ -14,7 +14,10 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
-pub use transport::{Connection, Listener, LocalTcp};
+pub use transport::{Accepted, Access, Connection, Listener, LocalTcp};
+
+#[cfg(feature = "secure")]
+pub mod wireless;
 
 const IDLE_EXIT: Duration = Duration::from_secs(60);
 const CONTROL_IDLE: Duration = Duration::from_secs(30);
@@ -41,6 +44,10 @@ struct Client {
     reader: Reader,
     out: Vec<u8>,
     hello: bool,
+    hello_by: Instant,
+    access: Access,
+    enabled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    flush_pending: bool,
     enc: Encoder,
     pull: Option<u32>,
     settles: Vec<(u32, Duration, Instant, Instant)>,
@@ -50,6 +57,12 @@ struct Client {
 }
 
 impl Client {
+    fn permitted(&self) -> bool {
+        self.enabled
+            .as_ref()
+            .is_none_or(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     fn send(&mut self, id: u32, body: Body) {
         match Envelope::new(id, body).to_wire() {
             Ok(b) => self.out.extend_from_slice(&b),
@@ -76,6 +89,14 @@ impl Client {
                 }
             }
         }
+        self.flush_pending = match self.stream.flush() {
+            Ok(()) => false,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
+            Err(_) => {
+                self.dead = true;
+                false
+            }
+        };
         if self.out.len() > MAX_OUT {
             self.dead = true;
         }
@@ -147,6 +168,9 @@ fn welcome(device: &str) -> Body {
 }
 
 pub trait Screen {
+    fn awake(&self) -> bool {
+        true
+    }
     fn read(&mut self, frame: &mut [u8]) -> io::Result<()>;
     fn transfers_moved(&mut self) -> bool {
         false
@@ -164,12 +188,13 @@ pub trait Keyboard {
     fn set(&mut self, code: u16, down: bool) -> io::Result<()>;
 }
 
-pub struct Server<S, K, L> {
-    listener: L,
+pub struct Server<S, K> {
+    listeners: Vec<Box<dyn Listener>>,
     idle_exit: bool,
     device: String,
     shell_address: SocketAddr,
     indicator: fn(bool),
+    indicated: bool,
     frame: Vec<u8>,
     clients: Vec<Client>,
     next_token: u64,
@@ -185,9 +210,8 @@ pub struct Server<S, K, L> {
     alone_since: Option<Instant>,
 }
 
-impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
+impl<S: Screen, K: Keyboard> Server<S, K> {
     pub fn new(
-        listener: L,
         screen: S,
         keyboard: K,
         shell_address: SocketAddr,
@@ -196,7 +220,7 @@ impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
     ) -> Self {
         let now = Instant::now();
         Self {
-            listener,
+            listeners: Vec::new(),
             screen,
             keyboard,
             shell_address,
@@ -204,6 +228,7 @@ impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
             device,
             frame: vec![0; FRAME_BYTES],
             indicator: |_| {},
+            indicated: false,
             idle_exit: false,
             clients: Vec::new(),
             next_token: 0,
@@ -217,6 +242,10 @@ impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
         }
     }
 
+    pub fn listen(&mut self, listener: impl Listener + 'static) {
+        self.listeners.push(Box::new(listener));
+    }
+
     pub fn idle_exit(mut self, enabled: bool) -> Self {
         self.idle_exit = enabled;
         self
@@ -225,6 +254,17 @@ impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
     pub fn indicator(mut self, indicator: fn(bool)) -> Self {
         self.indicator = indicator;
         self
+    }
+
+    fn refresh_indicator(&mut self) {
+        let on = self.mirror_owner.is_some()
+            || self.clients.iter().any(|client| {
+                client.access != Access::Local && client.hello && !client.dead && client.permitted()
+            });
+        if self.indicated != on {
+            (self.indicator)(on);
+            self.indicated = on;
+        }
     }
 
     fn take_control(&mut self, token: u64, now: Instant) -> bool {
@@ -301,6 +341,10 @@ impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
         else {
             return;
         };
+        if !c.permitted() {
+            c.dead = true;
+            return;
+        }
         let Some(body) = env.body else {
             c.send(id, failure(FailureCode::Unsupported, "unknown request"));
             return;
@@ -310,12 +354,51 @@ impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
                 Body::Hello(h) if h.version >= 1 => {
                     c.hello = true;
                     c.send(id, welcome(device));
+                    self.refresh_indicator();
                 }
                 _ => {
                     c.send(id, failure(FailureCode::BadRequest, "hello first"));
                     c.dead = true;
                 }
             }
+            return;
+        }
+        if c.access == Access::View
+            && !matches!(
+                body,
+                Body::Hello(_)
+                    | Body::FramePull(_)
+                    | Body::TextPull(_)
+                    | Body::StatePull(_)
+                    | Body::AppsPull(_)
+                    | Body::Settle(_)
+                    | Body::Until(_)
+            )
+        {
+            c.send(
+                id,
+                failure(
+                    FailureCode::Unsupported,
+                    "this paired device has view access",
+                ),
+            );
+            return;
+        }
+        if c.access == Access::Control && matches!(body, Body::Mirror(_)) {
+            c.send(
+                id,
+                failure(
+                    FailureCode::Unsupported,
+                    "Wi-Fi follows the display idle timer",
+                ),
+            );
+            return;
+        }
+        if c.access != Access::Local && matches!(body, Body::FramePull(_)) && !self.screen.awake() {
+            c.send(
+                id,
+                failure(FailureCode::Busy, "the device display is asleep"),
+            );
             return;
         }
         let controls = matches!(
@@ -497,7 +580,7 @@ impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
         if env.id == 0 {
             if let Some(Body::State(s)) = &env.body {
                 if !s.mirror && self.mirror_owner.take().is_some() {
-                    (self.indicator)(false);
+                    self.refresh_indicator();
                 }
                 let body = Body::State(s.clone());
                 for c in self.clients.iter_mut().filter(|c| c.hello && !c.dead) {
@@ -517,8 +600,8 @@ impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
                         self.mirror_off_quietly();
                         return;
                     }
-                    (self.indicator)(on);
                     self.mirror_owner = on.then_some(token);
+                    self.refresh_indicator();
                 }
                 let body = env
                     .body
@@ -562,15 +645,31 @@ impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
 
     /// Frames, settles and untils that can be answered now.
     fn service(&mut self, now: Instant) {
+        if let Some((token, _)) = self
+            .controller
+            .take_if(|(_, last)| now >= *last + CONTROL_IDLE)
+            && let Some(client) = self.clients.iter_mut().find(|client| client.token == token)
+        {
+            let held = std::mem::take(&mut client.held);
+            self.release(&held, &[]);
+        }
+        for client in self
+            .clients
+            .iter_mut()
+            .filter(|c| !c.permitted() || !c.hello && now >= c.hello_by)
+        {
+            client.dead = true;
+        }
         let waiting = self.clients.iter().any(|c| c.pull.is_some());
         if waiting && (self.dirty || self.want_frame) {
+            let awake = self.screen.awake();
             if let Err(e) = self.screen.read(&mut self.frame) {
                 eprintln!("megalinkd: framebuffer: {e}");
             } else {
                 for c in self
                     .clients
                     .iter_mut()
-                    .filter(|c| c.pull.is_some() && !c.dead)
+                    .filter(|c| c.pull.is_some() && !c.dead && (c.access == Access::Local || awake))
                 {
                     if let Some(u) = c.enc.update(&self.frame) {
                         let id = c.pull.take().unwrap();
@@ -644,6 +743,9 @@ impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
             t.push(now + CHECK_EVERY);
         }
         for c in &self.clients {
+            if !c.hello {
+                t.push(c.hello_by);
+            }
             for &(_, quiet, deadline, start) in &c.settles {
                 t.push((self.last_change.max(start) + quiet).min(deadline));
             }
@@ -655,6 +757,14 @@ impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
                 });
             }
         }
+        if let Some((_, last)) = self.controller {
+            t.push(last + CONTROL_IDLE);
+        }
+        t.extend(
+            self.listeners
+                .iter()
+                .filter_map(|listener| listener.deadline(now)),
+        );
         if self.idle_exit
             && let Some(s) = self.alone_since
         {
@@ -681,7 +791,7 @@ impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
         }
         if self.mirror_owner == Some(c.token) {
             self.mirror_owner = None;
-            (self.indicator)(false);
+            self.refresh_indicator();
             self.mirror_off_quietly();
         }
     }
@@ -689,18 +799,37 @@ impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
     pub fn run(&mut self, stop: Option<RawFd>) -> io::Result<()> {
         loop {
             let now = Instant::now();
+            let kept = self.clients.iter().any(|client| !client.dead)
+                || self
+                    .listeners
+                    .iter()
+                    .any(|listener| listener.keep_alive(now));
+            self.alone_since = if kept {
+                None
+            } else {
+                Some(self.alone_since.unwrap_or(now))
+            };
             self.service(now);
             if self.idle_exit && self.alone_since.is_some_and(|s| now >= s + IDLE_EXIT) {
                 return Ok(());
             }
-            let mut fds = vec![libc::pollfd {
-                fd: self.listener.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            }];
+            let mut fds: Vec<_> = self
+                .listeners
+                .iter()
+                .map(|listener| libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                })
+                .collect();
             let clients_at = fds.len();
             for c in &self.clients {
-                let events = libc::POLLIN | if c.out.is_empty() { 0 } else { libc::POLLOUT };
+                let events = libc::POLLIN
+                    | if c.out.is_empty() && !c.flush_pending {
+                        0
+                    } else {
+                        libc::POLLOUT
+                    };
                 fds.push(libc::pollfd {
                     fd: c.stream.as_raw_fd(),
                     events,
@@ -742,6 +871,7 @@ impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
                 for c in std::mem::take(&mut self.clients) {
                     self.drop_client(c);
                 }
+                self.refresh_indicator();
                 return Ok(());
             }
             let now = Instant::now();
@@ -812,8 +942,10 @@ impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
                     self.shell_lost();
                 }
             }
-            if fds[0].revents != 0 {
-                self.accept();
+            for (index, fd) in fds[..clients_at].iter().enumerate() {
+                if fd.revents != 0 {
+                    self.accept(index, now);
+                }
             }
             let gone: Vec<Client> = {
                 let (dead, live): (Vec<Client>, Vec<Client>) = std::mem::take(&mut self.clients)
@@ -825,18 +957,14 @@ impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
             for c in gone {
                 self.drop_client(c);
             }
+            self.refresh_indicator();
             self.screen.watch(!self.clients.is_empty());
-            self.alone_since = if self.clients.is_empty() {
-                Some(self.alone_since.unwrap_or(now))
-            } else {
-                None
-            };
         }
     }
 
     fn shell_lost(&mut self) {
         if self.mirror_owner.take().is_some() {
-            (self.indicator)(false);
+            self.refresh_indicator();
         }
         let Some(s) = self.shell.take() else { return };
         for (_, p) in s.pending {
@@ -876,8 +1004,16 @@ impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
         }
     }
 
-    fn accept(&mut self) {
-        while let Ok(Some(stream)) = self.listener.accept() {
+    fn accept(&mut self, index: usize, now: Instant) {
+        for _ in 0..16 {
+            let Ok(Some(Accepted {
+                stream,
+                access,
+                enabled,
+            })) = self.listeners[index].accept()
+            else {
+                break;
+            };
             if self.clients.len() >= MAX_CLIENTS {
                 continue;
             }
@@ -888,6 +1024,10 @@ impl<S: Screen, K: Keyboard, L: Listener> Server<S, K, L> {
                 reader: Reader::new(),
                 out: Vec::new(),
                 hello: false,
+                hello_by: now + Duration::from_secs(5),
+                access,
+                enabled,
+                flush_pending: false,
                 enc: Encoder::new(),
                 pull: None,
                 settles: Vec::new(),
