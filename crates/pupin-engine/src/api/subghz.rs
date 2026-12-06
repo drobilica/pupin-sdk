@@ -22,7 +22,7 @@ const TEXT_SCAN_MAX_SECS: u32 = 50;
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Call {
-    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20")]
     pub op: Option<Op>,
 }
 
@@ -48,6 +48,26 @@ pub enum Op {
     Put(Put),
     #[prost(message, tag = "10")]
     Set(Set),
+    #[prost(message, tag = "11")]
+    Save(Save),
+    #[prost(message, tag = "12")]
+    Record(Record),
+    #[prost(message, tag = "13")]
+    Spectrum(Scope),
+    #[prost(message, tag = "14")]
+    Find(Scope),
+    #[prost(message, tag = "15")]
+    Listen(Listen),
+    #[prost(message, tag = "16")]
+    Protocols(Protocols),
+    #[prost(message, tag = "17")]
+    Add(Add),
+    #[prost(message, tag = "18")]
+    Assign(Assign),
+    #[prost(message, tag = "19")]
+    RenameRemote(Rename),
+    #[prost(message, tag = "20")]
+    PutRemote(Put),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -68,6 +88,12 @@ pub struct Scan {
     /// Also save signals nothing decodes, as RAW recordings; always, when the settings say so.
     #[prost(bool, tag = "4")]
     pub keep_raw: bool,
+    #[prost(bool, tag = "5")]
+    pub manual: bool,
+    #[prost(bool, tag = "6")]
+    pub group: bool,
+    #[prost(bool, tag = "7")]
+    pub new_job: bool,
 }
 
 /// Sends a saved signal `repeats` times (0: the protocol's own count; at most
@@ -78,6 +104,12 @@ pub struct Send {
     pub name: String,
     #[prost(uint32, tag = "2")]
     pub repeats: u32,
+    #[prost(bool, tag = "3")]
+    pub hold: bool,
+    #[prost(bool, tag = "4")]
+    pub renew: bool,
+    #[prost(uint64, tag = "5")]
+    pub job_id: u64,
 }
 
 /// Changes the settings scans and sends follow; what the call leaves out stays.
@@ -114,24 +146,223 @@ pub struct Settings {
     pub keep_raw: bool,
 }
 
-/// Ends a scan, or a send between repeats.
 #[derive(Clone, PartialEq, Message)]
-pub struct Stop {}
+pub struct Save {
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(string, tag = "2")]
+    pub name: String,
+}
 
 #[derive(Clone, PartialEq, Message)]
-pub struct List {}
+pub struct Record {
+    #[prost(uint32, tag = "1")]
+    pub khz: u32,
+    #[prost(uint32, tag = "2")]
+    pub secs: u32,
+    #[prost(string, tag = "3")]
+    pub preset: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Scope {
+    #[prost(uint32, tag = "1")]
+    pub khz: u32,
+    #[prost(uint32, tag = "2")]
+    pub secs: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Enumeration)]
+pub enum SensorKind {
+    Weather = 0,
+    Tires = 1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Enumeration)]
+pub enum TireModem {
+    Fsk = 0,
+    FskSlow = 1,
+    Ook = 2,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Listen {
+    #[prost(uint32, tag = "1")]
+    pub khz: u32,
+    #[prost(uint32, tag = "2")]
+    pub secs: u32,
+    #[prost(enumeration = "SensorKind", tag = "3")]
+    pub kind: i32,
+    #[prost(enumeration = "TireModem", tag = "4")]
+    pub modem: i32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Recording {
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(uint32, tag = "2")]
+    pub khz: u32,
+    #[prost(uint32, tag = "3")]
+    pub pulses: u32,
+    #[prost(uint32, tag = "4")]
+    pub micros: u32,
+    #[prost(sint32, optional, tag = "5")]
+    pub dbm: Option<i32>,
+    #[prost(string, tag = "6")]
+    pub preset: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Levels {
+    #[prost(uint32, tag = "1")]
+    pub start_hz: u32,
+    #[prost(uint32, tag = "2")]
+    pub step_hz: u32,
+    #[prost(sint32, repeated, tag = "3")]
+    pub dbm: Vec<i32>,
+    #[prost(message, optional, tag = "4")]
+    pub peak: Option<Peak>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Peak {
+    #[prost(uint32, tag = "1")]
+    pub khz: u32,
+    #[prost(sint32, tag = "2")]
+    pub dbm: i32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Sensor {
+    #[prost(string, tag = "1")]
+    pub model: String,
+    #[prost(string, tag = "2")]
+    pub id: String,
+    #[prost(uint32, optional, tag = "3")]
+    pub channel: Option<u32>,
+    #[prost(uint32, tag = "4")]
+    pub khz: u32,
+    #[prost(uint32, tag = "5")]
+    pub count: u32,
+    #[prost(sint32, optional, tag = "6")]
+    pub dbm: Option<i32>,
+    #[prost(message, repeated, tag = "7")]
+    pub readings: Vec<Reading>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Reading {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub value: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Signal {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub protocol: String,
+    #[prost(string, tag = "3")]
+    pub key: String,
+    #[prost(string, tag = "4")]
+    pub preset: String,
+    #[prost(uint32, tag = "5")]
+    pub khz: u32,
+    #[prost(uint32, tag = "6")]
+    pub bits: u32,
+    #[prost(bool, tag = "7")]
+    pub sendable: bool,
+    #[prost(string, tag = "8")]
+    pub problem: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Protocols {}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Protocol {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(uint32, tag = "2")]
+    pub bits: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Add {
+    #[prost(string, tag = "1")]
+    pub protocol: String,
+    #[prost(string, tag = "2")]
+    pub key: String,
+    #[prost(string, tag = "3")]
+    pub name: String,
+    #[prost(uint32, tag = "4")]
+    pub khz: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Assign {
+    #[prost(string, tag = "1")]
+    pub remote: String,
+    #[prost(string, tag = "2")]
+    pub signal: String,
+    #[prost(string, tag = "3")]
+    pub label: String,
+    #[prost(uint32, tag = "4")]
+    pub slot: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Remote {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(message, repeated, tag = "2")]
+    pub slots: Vec<Slot>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Slot {
+    #[prost(uint32, tag = "1")]
+    pub index: u32,
+    #[prost(string, tag = "2")]
+    pub signal: String,
+    #[prost(string, tag = "3")]
+    pub label: String,
+}
+
+/// Stops the active job.
+#[derive(Clone, PartialEq, Message)]
+pub struct Stop {
+    /// When set, stop only the job with this ID.
+    #[prost(uint64, tag = "1")]
+    pub job_id: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct List {
+    #[prost(bool, tag = "1")]
+    pub remotes: bool,
+}
 
 /// A saved signal's file.
 #[derive(Clone, PartialEq, Message)]
 pub struct Show {
     #[prost(string, tag = "1")]
     pub name: String,
+    #[prost(bool, tag = "2")]
+    pub remotes: bool,
+    #[prost(bool, tag = "3")]
+    pub details_only: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Delete {
     #[prost(string, tag = "1")]
     pub name: String,
+    #[prost(bool, tag = "2")]
+    pub remotes: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
@@ -139,6 +370,10 @@ pub enum Job {
     None = 0,
     Scanning = 1,
     Sending = 2,
+    Recording = 3,
+    Spectrum = 4,
+    Finding = 5,
+    Listening = 6,
 }
 
 /// A signal a scan heard.
@@ -164,6 +399,10 @@ pub struct Heard {
     /// Times heard in this scan.
     #[prost(uint32, tag = "8")]
     pub count: u32,
+    #[prost(uint64, tag = "9")]
+    pub id: u64,
+    #[prost(string, tag = "10")]
+    pub remote: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -195,6 +434,16 @@ pub struct State {
     pub problem: String,
     #[prost(message, optional, tag = "10")]
     pub settings: Option<Settings>,
+    #[prost(message, optional, tag = "11")]
+    pub recorded: Option<Recording>,
+    #[prost(message, optional, tag = "12")]
+    pub levels: Option<Levels>,
+    #[prost(message, optional, tag = "13")]
+    pub peak: Option<Peak>,
+    #[prost(message, repeated, tag = "14")]
+    pub sensors: Vec<Sensor>,
+    #[prost(uint64, tag = "15")]
+    pub job_id: u64,
 }
 
 /// Every reply: the state, and what a `List` or `Show` answers.
@@ -204,6 +453,12 @@ pub struct Reply {
     pub state: Option<State>,
     #[prost(oneof = "Answer", tags = "2, 3, 4")]
     pub answer: Option<Answer>,
+    #[prost(message, optional, tag = "5")]
+    pub signal: Option<Signal>,
+    #[prost(message, optional, tag = "6")]
+    pub remote: Option<Remote>,
+    #[prost(message, repeated, tag = "7")]
+    pub protocols: Vec<Protocol>,
 }
 
 /// A job finished; an empty `error` is success. `summary` says what it did.
@@ -219,7 +474,7 @@ pub struct Done {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Event {
-    #[prost(oneof = "Happened", tags = "1, 2, 3")]
+    #[prost(oneof = "Happened", tags = "1, 2, 3, 4, 5, 6")]
     pub happened: Option<Happened>,
 }
 
@@ -232,6 +487,12 @@ pub enum Happened {
     /// A scan heard a signal, new or again.
     #[prost(message, tag = "3")]
     Heard(Heard),
+    #[prost(message, tag = "4")]
+    Levels(Levels),
+    #[prost(message, tag = "5")]
+    Peak(Peak),
+    #[prost(message, tag = "6")]
+    Sensor(Sensor),
 }
 
 pub fn call(op: Op) -> Vec<u8> {
@@ -243,7 +504,7 @@ pub fn decode(call: &[u8]) -> Option<Op> {
 }
 
 pub fn needs_control(call: &[u8]) -> bool {
-    !matches!(decode(call), Some(Op::Get(_) | Op::List(_) | Op::Show(_)))
+    !matches!(decode(call), Some(Op::Get(_) | Op::List(_) | Op::Show(_) | Op::Protocols(_)))
 }
 
 pub fn event(happened: Happened) -> Vec<u8> {
@@ -251,10 +512,14 @@ pub fn event(happened: Happened) -> Vec<u8> {
 }
 
 pub fn reply(state: State, answer: Option<Answer>) -> Vec<u8> {
-    Reply { state: Some(state), answer }.encode_to_vec()
+    Reply { state: Some(state), answer, ..Reply::default() }.encode_to_vec()
 }
 
-fn mhz(khz: u32) -> String {
+pub fn reply_with(state: State, reply: Reply) -> Vec<u8> {
+    Reply { state: Some(state), ..reply }.encode_to_vec()
+}
+
+pub fn mhz(khz: u32) -> String {
     format!("{}.{:02} MHz", khz / 1000, khz % 1000 / 10)
 }
 
@@ -265,6 +530,9 @@ pub fn describe_heard(h: &Heard) -> String {
         words.push(format!("×{}", h.count));
     }
     words.retain(|w| !w.is_empty());
+    if h.name.is_empty() && h.id != 0 {
+        return format!("{}, capture {}", words.join(" "), h.id);
+    }
     format!("{}, {}: {}", words.join(" "), if h.known { "known" } else { "new" }, h.name)
 }
 
@@ -301,8 +569,18 @@ fn describe(s: &State) -> String {
             s.heard.len()
         ),
         Job::Sending => format!("sending {}…", s.sending),
+        Job::Recording => format!("recording RAW at {}", mhz(s.khz)),
+        Job::Spectrum => format!("spectrum at {}", mhz(s.khz)),
+        Job::Finding => format!("finding frequency at {}", mhz(s.khz)),
+        Job::Listening => format!("listening for sensors at {}", mhz(s.khz)),
     }];
     lines.extend(s.heard.iter().map(|h| format!("  {}", describe_heard(h))));
+    if let Some(recorded) = &s.recorded {
+        lines.push(format!("recording {}: {} pulses", recorded.id, recorded.pulses));
+    }
+    if let Some(peak) = &s.peak {
+        lines.push(format!("peak {} {} dBm", mhz(peak.khz), peak.dbm));
+    }
     lines.extend(s.settings.as_ref().filter(|_| s.job() == Job::None).map(|set| format!("settings: {}", describe_settings(set))));
     if !s.problem.is_empty() {
         lines.push(s.problem.clone());
@@ -325,6 +603,8 @@ fn scan(words: &[&str]) -> Result<Scan, String> {
         match *w {
             "fixed" => scan.fixed = true,
             "raw" => scan.keep_raw = true,
+            "manual" => scan.manual = true,
+            "group" => scan.group = true,
             n => numbers.push(n),
         }
     }
@@ -332,7 +612,7 @@ fn scan(words: &[&str]) -> Result<Scan, String> {
         [] => {}
         [secs] => scan.secs = number(secs, TEXT_SCAN_MAX_SECS, "seconds")?,
         [secs, khz] => (scan.secs, scan.khz) = (number(secs, TEXT_SCAN_MAX_SECS, "seconds")?, number(khz, 1_000_000, "kHz")?),
-        _ => return Err("scan [SECS] [KHZ] [fixed] [raw]".into()),
+        _ => return Err("scan [SECS] [KHZ] [fixed] [raw] [manual] [group]".into()),
     }
     Ok(scan)
 }
@@ -350,12 +630,44 @@ impl super::TextApi for Text {
         let op = match w.as_slice() {
             ["get"] => Op::Get(Get {}),
             ["scan", rest @ ..] => Op::Scan(scan(rest)?),
-            ["send", name] => Op::Send(Send { name: name.to_string(), repeats: 0 }),
-            ["send", name, n] => Op::Send(Send { name: name.to_string(), repeats: number(n, SEND_MAX_REPEATS, "repeats")? }),
-            ["stop"] => Op::Stop(Stop {}),
-            ["list"] => Op::List(List {}),
-            ["show", name] => Op::Show(Show { name: name.to_string() }),
-            ["delete", name] => Op::Delete(Delete { name: name.to_string() }),
+            ["send", name] => Op::Send(Send { name: (*name).into(), ..Send::default() }),
+            ["send", name, "hold"] => Op::Send(Send { name: (*name).into(), hold: true, ..Send::default() }),
+            ["send", name, n] => Op::Send(Send { name: name.to_string(), repeats: number(n, SEND_MAX_REPEATS, "repeats")?, ..Send::default() }),
+            ["stop"] => Op::Stop(Stop::default()),
+            ["list"] => Op::List(List::default()),
+            ["list", "remotes"] => Op::List(List { remotes: true }),
+            ["show-remote", name] => Op::Show(Show { name: (*name).into(), remotes: true, details_only: false }),
+            ["delete-remote", name] => Op::Delete(Delete { name: (*name).into(), remotes: true }),
+            ["rename-remote", name, to] => Op::RenameRemote(Rename { name: (*name).into(), to: (*to).into() }),
+            ["put-remote", name, rest @ ..] => Op::PutRemote(Put::parse(name, rest)?),
+            ["save", id] | ["save", id, _] => Op::Save(Save { id: id.parse().map_err(|_| "invalid capture ID")?, name: w.get(2).copied().unwrap_or("").into() }),
+            [job @ ("record" | "spectrum" | "find"), rest @ ..] if rest.len() <= 2 => {
+                let scope = text_scope(rest)?;
+                match *job {
+                    "record" => Op::Record(Record { khz: scope.khz, secs: scope.secs, preset: String::new() }),
+                    "spectrum" => Op::Spectrum(scope),
+                    _ => Op::Find(scope),
+                }
+            }
+            ["listen", kind, rest @ ..] if rest.len() <= 3 => {
+                let kind = match *kind {
+                    "weather" => SensorKind::Weather, "tires" => SensorKind::Tires,
+                    _ => return Err("listen weather or tires".into()),
+                };
+                let scope = text_scope(&rest[..rest.len().min(2)])?;
+                let modem = match rest.get(2).copied().unwrap_or("fsk") {
+                    "fsk" => TireModem::Fsk, "slow" => TireModem::FskSlow, "ook" => TireModem::Ook,
+                    _ => return Err("expected fsk, slow or ook".into()),
+                };
+                Op::Listen(Listen { khz: scope.khz, secs: scope.secs, kind: kind as i32, modem: modem as i32 })
+            }
+            ["protocols"] => Op::Protocols(Protocols {}),
+            ["add", protocol, key, khz, name] => Op::Add(Add { protocol: (*protocol).into(), key: (*key).into(), khz: number(khz, 1_000_000, "kHz")?, name: (*name).into() }),
+            ["assign", remote, slot, signal] | ["assign", remote, slot, signal, _] => Op::Assign(Assign {
+                remote: (*remote).into(), slot: number(slot, 5, "slot")?.checked_sub(1).ok_or("slot must be 1 to 5")?, signal: (*signal).into(), label: w.get(4).copied().unwrap_or("").into(),
+            }),
+            ["show", name] => Op::Show(Show { name: (*name).into(), ..Show::default() }),
+            ["delete", name] => Op::Delete(Delete { name: (*name).into(), ..Delete::default() }),
             ["rename", name, to] => Op::Rename(Rename { name: name.to_string(), to: to.to_string() }),
             ["put", name, rest @ ..] => Op::Put(Put::parse(name, rest)?),
             ["set", what, value] => Op::Set(set(what, value)?),
@@ -371,12 +683,16 @@ impl super::TextApi for Text {
     fn input(&self, data: &[u8], input: String) -> Option<Vec<u8>> {
         match decode(data)? {
             Op::Put(put) => Some(call(Op::Put(Put { text: input, ..put }))),
+            Op::PutRemote(put) => Some(call(Op::PutRemote(Put { text: input, ..put }))),
             _ => None,
         }
     }
 
     fn reply(&self, data: &[u8]) -> String {
         let Ok(r) = Reply::decode(data) else { return "undecodable reply".into() };
+        if !r.protocols.is_empty() {
+            return r.protocols.iter().map(|p| format!("{} {} bits", p.name, p.bits)).collect::<Vec<_>>().join("\n");
+        }
         match r.answer {
             Some(answer) => super::files::text(answer, "no signals"),
             None => describe(&r.state.unwrap_or_default()),
@@ -388,31 +704,44 @@ impl super::TextApi for Text {
             Ok(Some(Happened::State(s))) => describe(&s),
             Ok(Some(Happened::Done(d))) => done_text(&d).unwrap_or_else(|e| format!("failed: {e}")),
             Ok(Some(Happened::Heard(h))) => format!("heard {}", describe_heard(&h)),
+            Ok(Some(Happened::Levels(l))) => format!("{} bins from {} Hz", l.dbm.len(), l.start_hz),
+            Ok(Some(Happened::Peak(p))) => format!("peak {} {} dBm", mhz(p.khz), p.dbm),
+            Ok(Some(Happened::Sensor(s))) => format!("{} {} {}", s.model, s.id, s.readings.iter().map(|r| format!("{} {}", r.name, r.value)).collect::<Vec<_>>().join(", ")),
             Ok(None) => "empty event".into(),
             Err(e) => format!("undecodable event: {e}"),
         }
     }
 
     fn pending(&self, call: &[u8], reply: &[u8]) -> bool {
-        let job = match decode(call) {
-            Some(Op::Scan(_)) => Job::Scanning,
-            Some(Op::Send(_)) => Job::Sending,
-            _ => return false,
-        };
-        Reply::decode(reply).is_ok_and(|r| r.state.is_some_and(|s| s.job() == job))
+        job_of(decode(call)).is_some_and(|job| Reply::decode(reply).is_ok_and(|r| r.state.is_some_and(|s| s.job() == job)))
     }
 
     fn finished(&self, call: &[u8], event: &[u8]) -> Option<Result<String, String>> {
-        let job = match decode(call)? {
-            Op::Scan(_) => Job::Scanning,
-            Op::Send(_) => Job::Sending,
-            _ => return None,
-        };
+        let job = job_of(decode(call))?;
         let Happened::Done(d) = Event::decode(event).ok()?.happened? else { return None };
         (d.job() == job).then(|| done_text(&d))
     }
 
     fn usage(&self) -> &'static str {
-        "get | scan [SECS] [KHZ] [fixed] [raw] | send NAME [REPEATS] | stop | list | show NAME | delete NAME | rename NAME TO | put NAME [replace] < FILE | set region EU|US | set khz KHZ | set preset NAME | set power DBM | set raw on|off"
+        "get | scan [SECS] [KHZ] [fixed] [raw] [manual] [group] | send NAME [REPEATS|hold] | save ID [NAME] | record|spectrum|find [SECS] [KHZ] | listen weather|tires [SECS] [KHZ] [fsk|slow|ook] | protocols | add PROTO KEY KHZ NAME | assign REMOTE SLOT SIGNAL [LABEL] | stop | list | show NAME | delete NAME | rename NAME TO | put NAME [replace] < FILE | set region EU|US | set khz KHZ | set preset NAME | set power DBM | set raw on|off"
     }
+}
+
+fn job_of(op: Option<Op>) -> Option<Job> {
+    match op {
+        Some(Op::Scan(_)) => Some(Job::Scanning),
+        Some(Op::Send(_)) => Some(Job::Sending),
+        Some(Op::Record(_)) => Some(Job::Recording),
+        Some(Op::Spectrum(_)) => Some(Job::Spectrum),
+        Some(Op::Find(_)) => Some(Job::Finding),
+        Some(Op::Listen(_)) => Some(Job::Listening),
+        _ => None,
+    }
+}
+
+fn text_scope(words: &[&str]) -> Result<Scope, String> {
+    Ok(Scope {
+        secs: words.first().map(|s| number(s, TEXT_SCAN_MAX_SECS, "seconds")).transpose()?.unwrap_or(0),
+        khz: words.get(1).map(|s| number(s, 1_000_000, "kHz")).transpose()?.unwrap_or(0),
+    })
 }

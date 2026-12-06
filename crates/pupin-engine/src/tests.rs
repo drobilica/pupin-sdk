@@ -594,7 +594,7 @@ fn the_subghz_text_form_round_trips_and_waits_for_jobs() {
     assert!(matches!(subghz::decode(&api.parse("scan").unwrap()), Some(Op::Scan(s)) if s == subghz::Scan::default()));
     assert!(api.parse("scan 51").is_err() && api.parse("scan 10 20 30").is_err() && api.parse("send garage 21").is_err());
 
-    let heard = Heard { name: "scan1203-01-princeton".into(), proto: "Princeton".into(), key: "0x123456".into(), khz: 433_920, preset: "AM650".into(), dbm: Some(-61), known: false, count: 2 };
+    let heard = Heard { name: "scan1203-01-princeton".into(), proto: "Princeton".into(), key: "0x123456".into(), khz: 433_920, preset: "AM650".into(), dbm: Some(-61), known: false, count: 2, ..Heard::default() };
     let state = |job: Job| State { job: job as i32, khz: 433_920, preset: "AM650".into(), sweep: true, secs_left: 12, heard: vec![heard.clone()], region: "EU".into(), ..State::default() };
     assert_eq!(
         api.reply(&subghz::reply(state(Job::Scanning), None)),
