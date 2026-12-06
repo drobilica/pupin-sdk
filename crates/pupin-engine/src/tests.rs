@@ -728,3 +728,57 @@ fn nfc_sector_read_and_verified_write_have_distinct_jobs_and_private_wifi_input(
     assert_eq!(Text.finished(&request, &done), Some(Ok("written and verified".into())));
     assert_eq!(Text.finished(&sectors, &done), None);
 }
+
+#[test]
+fn watched_link_orders_events_around_snapshots() {
+    use crate::{EngineLink, LinkNews};
+    use megalink_proto::{Body, Done, EngineEvent, EngineReply, Envelope, Reader};
+    use std::io::Write;
+
+    let dir = std::env::temp_dir().join(format!("pupin-engine-link-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("test.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut reader = Reader::new();
+        for id in 1..=3 {
+            let request = loop {
+                if let Some(request) = reader.next_message().unwrap() {
+                    break request;
+                }
+                let mut buf = [0; 256];
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0);
+                reader.push(&buf[..n]);
+            };
+            assert_eq!(request.id, id);
+            let frames = if id == 1 {
+                vec![Envelope::new(id, Body::Done(Done {}))]
+            } else {
+                let data = if id == 2 { 1 } else { 4 };
+                let event = |value| Envelope::new(0, Body::EngineEvent(EngineEvent { engine: "test".into(), data: vec![value] }));
+                vec![
+                    event(data),
+                    Envelope::new(id, Body::EngineReply(EngineReply { data: vec![data + 1] })),
+                    event(data + 2),
+                ]
+            };
+            let wire: Vec<u8> = frames.into_iter().flat_map(|frame| frame.to_wire().unwrap()).collect();
+            stream.write_all(&wire).unwrap();
+        }
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    });
+
+    let now = Instant::now();
+    let (mut link, news) = EngineLink::open("test", path, get(), now);
+    assert_eq!(news, [LinkNews::Connected(vec![2]), LinkNews::Event(vec![3])]);
+    assert_eq!(
+        link.call(set(5), true, now),
+        [LinkNews::BeforeReply(vec![4]), LinkNews::Reply(vec![5]), LinkNews::Event(vec![6])],
+    );
+    drop(link);
+    server.join().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}

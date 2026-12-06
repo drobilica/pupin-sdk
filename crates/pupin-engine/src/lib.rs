@@ -8,6 +8,7 @@ pub mod api;
 mod client;
 mod engine;
 mod host;
+mod link;
 pub mod systemd;
 mod wake;
 #[cfg(any(test, feature = "test-engine"))]
@@ -16,6 +17,7 @@ pub mod test_engine;
 pub use client::{CallError, Client, SOCKET_DIR, engines_in, socket_in, socket_path};
 pub use engine::{Engine, Outcome, Refusal};
 pub use host::Host;
+pub use link::{EngineLink, LinkNews};
 pub use wake::{Ringer, Wake};
 pub use megalink_proto::{EngineEvent, FailureCode};
 

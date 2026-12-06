@@ -127,6 +127,10 @@ impl Client {
         Ok(self.events.drain(..).collect())
     }
 
+    pub(super) fn take_queued_events(&mut self) -> impl Iterator<Item = EngineEvent> + '_ {
+        self.events.drain(..)
+    }
+
     fn read_available(&mut self) -> Result<(), CallError> {
         let mut buf = [0u8; 16384];
         loop {
