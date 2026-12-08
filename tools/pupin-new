@@ -11,10 +11,11 @@ name=$1
 if [[ ${2:-} == --local-sdk ]]; then
     dependency="path = \"$sdk/crates/pupin-gfx\""
 else
-    dependency='git = "https://github.com/drobilica/pupin-sdk", tag = "v1.0.0"'
+    dependency='git = "https://github.com/drobilica/pupin-sdk", tag = "v1.0.1"'
 fi
 mkdir -- "$name"
-mkdir -- "$name/src"
+mkdir -- "$name/src" "$name/.cargo"
+cp -- "$sdk/.cargo/config.toml" "$name/.cargo/config.toml"
 cp -- "$sdk/crates/pupin-gfx/examples/hello.rs" "$name/src/main.rs"
 cat >"$name/Cargo.toml" <<MANIFEST
 [package]

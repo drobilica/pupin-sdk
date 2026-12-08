@@ -5,10 +5,11 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
 "$sdk/tools/pupin-new" fruit-counter
-grep -Fq 'tag = "v1.0.0"' fruit-counter/Cargo.toml
+grep -Fq 'tag = "v1.0.1"' fruit-counter/Cargo.toml
 grep -Fxq 'Exec=/usr/bin/fruit-counter' fruit-counter/fruit-counter.desktop
 grep -Fxq 'X-Pupin-Text=true' fruit-counter/fruit-counter.desktop
 cmp "$sdk/crates/pupin-gfx/examples/hello.rs" fruit-counter/src/main.rs
+cmp "$sdk/.cargo/config.toml" fruit-counter/.cargo/config.toml
 if "$sdk/tools/pupin-new" fruit-counter; then exit 1; fi
 if "$sdk/tools/pupin-new" ../outside; then exit 1; fi
 if "$sdk/tools/pupin-new" bad-name --invalid; then exit 1; fi

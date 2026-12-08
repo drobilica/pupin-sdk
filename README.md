@@ -18,7 +18,7 @@ Rust, static binaries. Pin a release tag:
 
 ```toml
 [dependencies]
-pupin-gfx = { git = "https://github.com/drobilica/pupin-sdk", tag = "v1.0.0" }
+pupin-gfx = { git = "https://github.com/drobilica/pupin-sdk", tag = "v1.0.1" }
 ```
 
 ## Developer kit
