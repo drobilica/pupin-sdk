@@ -14,4 +14,4 @@ jobs:
       - uses: actions/checkout@v5
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - run: rustup target add aarch64-unknown-linux-musl && cargo test --workspace --locked --target aarch64-unknown-linux-musl
+      - run: rustup target add aarch64-unknown-linux-musl && cargo test --workspace --locked --target aarch64-unknown-linux-musl --exclude megalink-viewer

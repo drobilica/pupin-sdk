@@ -11,8 +11,12 @@ a tag. Protocol fields keep their tags forever; new fields and messages only add
 ```sh
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo test --workspace --locked --target aarch64-unknown-linux-musl
+cargo test --workspace --locked --target aarch64-unknown-linux-musl --exclude megalink-viewer
 ```
+
+The desktop-only X11 viewer is covered by native tests and Clippy, not the static device target.
+On x86-64, set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER=qemu-aarch64-static`
+to execute ARM64 tests.
 
 A change that users see is checked on the device through a consumer (pupinUI's `./deploy.sh`
 built against the local checkout with a `[patch]` entry).
@@ -40,9 +44,8 @@ pupin-docs). The feature plan, the work queue and when to ask the owner are in p
    **Decisions** that come up along the way go to one fresh Fable subagent, given the question,
    options and constraints; its call stands. The owner is asked only for what needs their
    hands (hardware, reflash), public releases, secrets, deleting data or spending.
-5. **Push.** When 2-4 pass, commit and push to `main` without asking, then report the commit
-   hash and what changed. Do not push failing, unverified or experimental work.
-   Network and git commands run under `timeout`.
+5. **Push and verify.** Follow the shared rule in pupin-docs using `./pupin push sdk`.
+   Do not push failing, unverified or experimental work.
 
 Work happens on more than one computer. `git fetch` before starting and push finished work
 promptly, so the other machine does not build on a stale tree.
