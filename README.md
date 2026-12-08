@@ -18,13 +18,13 @@ Rust, static binaries. Pin a release tag:
 
 ```toml
 [dependencies]
-pupin-gfx = { git = "https://github.com/drobilica/pupin-sdk", tag = "v0.11.0" }
+pupin-gfx = { git = "https://github.com/drobilica/pupin-sdk", tag = "v1.0.0" }
 ```
 
 ## Developer kit
 
 Generate an app with `./tools/pupin-new NAME`. See the [developer kit](docs/developer-kit.md),
-[app contract](docs/app-contract.md) and [protocol v1 contract](docs/protocol-v1.md).
+[app contract](docs/app-contract.md) and [protocol v1 contract](docs/protocol-v1.md) and [1.0 compatibility promise](docs/compatibility.md).
 
 ## Wi-Fi pairing
 

@@ -803,7 +803,7 @@ checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 
 [[package]]
 name = "megalink"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "megalink-client",
  "megalink-proto",
@@ -814,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "megalink-client"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "megalink-proto",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "megalink-proto"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "lz4_flex",
  "prost",
@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "megalink-secure"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "hkdf 0.12.4",
  "libc",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "megalink-server"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "megalink-proto",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "megalink-sim"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "megalink-client",
@@ -869,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "megalink-viewer"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "megalink-client",
  "megalink-proto",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "megalink-web"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "getrandom 0.4.3",
  "httparse",
@@ -1132,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "pupin-engine"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "megalink-proto",
@@ -1141,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "pupin-gfx"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "minifb",

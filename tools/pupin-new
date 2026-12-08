@@ -11,7 +11,7 @@ name=$1
 if [[ ${2:-} == --local-sdk ]]; then
     dependency="path = \"$sdk/crates/pupin-gfx\""
 else
-    dependency='git = "https://github.com/drobilica/pupin-sdk", tag = "v0.19.2"'
+    dependency='git = "https://github.com/drobilica/pupin-sdk", tag = "v1.0.0"'
 fi
 mkdir -- "$name"
 mkdir -- "$name/src"

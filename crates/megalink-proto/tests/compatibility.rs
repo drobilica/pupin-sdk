@@ -121,7 +121,123 @@ fn v1_messages_keep_wire_compatibility() {
             ),
         ),
     ];
-    for (name, expected) in cases {
+    let remaining = [
+        (
+            "state_locked",
+            Envelope::new(
+                10,
+                Body::State(State {
+                    foreground: "home".into(),
+                    screen_on: true,
+                    locked: true,
+                    mirror: false,
+                }),
+            ),
+        ),
+        (
+            "state_mirror",
+            Envelope::new(
+                10,
+                Body::State(State {
+                    foreground: "home".into(),
+                    screen_on: true,
+                    locked: false,
+                    mirror: true,
+                }),
+            ),
+        ),
+        (
+            "frame_pull",
+            Envelope::new(13, Body::FramePull(FramePull { full: true })),
+        ),
+        ("text_pull", Envelope::new(14, Body::TextPull(TextPull {}))),
+        (
+            "text",
+            Envelope::new(
+                14,
+                Body::Text(Text {
+                    available: true,
+                    seq: 6,
+                    text: "Home".into(),
+                }),
+            ),
+        ),
+        (
+            "settle",
+            Envelope::new(
+                15,
+                Body::Settle(Settle {
+                    quiet_ms: 50,
+                    timeout_ms: 1000,
+                }),
+            ),
+        ),
+        (
+            "until",
+            Envelope::new(
+                16,
+                Body::Until(Until {
+                    text: "Home".into(),
+                    timeout_ms: 1000,
+                }),
+            ),
+        ),
+        ("apps_pull", Envelope::new(17, Body::AppsPull(AppsPull {}))),
+        (
+            "apps",
+            Envelope::new(
+                17,
+                Body::Apps(Apps {
+                    apps: vec![App {
+                        id: "hello".into(),
+                        name: "Hello".into(),
+                        running: true,
+                    }],
+                }),
+            ),
+        ),
+        (
+            "app_start",
+            Envelope::new(18, Body::AppStart(AppStart { id: "hello".into() })),
+        ),
+        ("app_stop", Envelope::new(19, Body::AppStop(AppStop {}))),
+        (
+            "state_pull",
+            Envelope::new(10, Body::StatePull(StatePull {})),
+        ),
+        (
+            "mirror",
+            Envelope::new(20, Body::Mirror(Mirror { on: true })),
+        ),
+        ("wake", Envelope::new(21, Body::Wake(Wake {}))),
+        (
+            "engine_reply",
+            Envelope::new(9, Body::EngineReply(EngineReply { data: vec![4] })),
+        ),
+        (
+            "engine_watch",
+            Envelope::new(
+                22,
+                Body::EngineWatch(EngineWatch {
+                    engine: "test".into(),
+                }),
+            ),
+        ),
+        (
+            "engines_pull",
+            Envelope::new(23, Body::EnginesPull(EnginesPull {})),
+        ),
+        (
+            "engines",
+            Envelope::new(
+                23,
+                Body::Engines(Engines {
+                    names: vec!["power".into(), "wifi".into()],
+                }),
+            ),
+        ),
+    ];
+    for (name, expected) in cases.into_iter().chain(remaining) {
         assert_eq!(read(name), expected, "{name}");
         assert_eq!(expected.to_wire().unwrap(), fixture(name), "{name}");
     }
