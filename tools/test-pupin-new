@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+sdk=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+cd "$tmp"
+"$sdk/tools/pupin-new" fruit-counter
+grep -Fq 'tag = "v0.19.2"' fruit-counter/Cargo.toml
+grep -Fxq 'Exec=/usr/bin/fruit-counter' fruit-counter/fruit-counter.desktop
+grep -Fxq 'X-Pupin-Text=true' fruit-counter/fruit-counter.desktop
+cmp "$sdk/crates/pupin-gfx/examples/hello.rs" fruit-counter/src/main.rs
+if "$sdk/tools/pupin-new" fruit-counter; then exit 1; fi
+if "$sdk/tools/pupin-new" ../outside; then exit 1; fi
+if "$sdk/tools/pupin-new" bad-name --invalid; then exit 1; fi
+"$sdk/tools/pupin-new" local-app --local-sdk
+grep -Fq "path = \"$sdk/crates/pupin-gfx\"" local-app/Cargo.toml
+echo 'Starter generator tests passed'

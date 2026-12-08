@@ -21,6 +21,11 @@ Rust, static binaries. Pin a release tag:
 pupin-gfx = { git = "https://github.com/drobilica/pupin-sdk", tag = "v0.11.0" }
 ```
 
+## Developer kit
+
+Generate an app with `./tools/pupin-new NAME`. See the [developer kit](docs/developer-kit.md),
+[app contract](docs/app-contract.md) and [protocol v1 contract](docs/protocol-v1.md).
+
 ## Wi-Fi pairing
 
 On CardputerZero, open **Settings → Developer → megaLink Wi-Fi** using the built-in keyboard.

@@ -9,6 +9,7 @@ a tag. Protocol fields keep their tags forever; new fields and messages only add
 ## Checks
 
 ```sh
+./tools/test-pupin-new
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --locked --target aarch64-unknown-linux-musl --exclude megalink-viewer
