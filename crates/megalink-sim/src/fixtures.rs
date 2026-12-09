@@ -527,6 +527,7 @@ fn tags(state: &mut nfc::State, call: &[u8]) -> Result<Outcome, Refusal> {
             let details = nfc::TagDetails {
                 tag: Some(tag),
                 memory_unit: "Pages".into(),
+                originality: nfc::Originality::Verified as i32,
                 memory: vec![nfc::MemoryRow {
                     index: 4,
                     data: "03 11 D1 01".into(),

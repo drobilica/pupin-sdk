@@ -305,6 +305,18 @@ pub struct TagDetails {
     pub memory: Vec<MemoryRow>,
     #[prost(message, repeated, tag = "7")]
     pub records: Vec<NdefRecord>,
+    #[prost(enumeration = "Originality", tag = "8")]
+    pub originality: i32,
+}
+
+/// Result of checking a Type 2 tag's NXP originality signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+#[repr(i32)]
+pub enum Originality {
+    Unavailable = 0,
+    Unread = 1,
+    NoMatchingKey = 2,
+    Verified = 3,
 }
 
 #[derive(Clone, PartialEq, Message)]
