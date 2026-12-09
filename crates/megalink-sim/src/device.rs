@@ -1,5 +1,5 @@
 use megalink_server::{Keyboard, LocalTcp, Screen, Server};
-use std::ffi::CStr;
+use std::ffi::{CStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: megalink-sim --ui PATH [--apps DIR] [--port PORT]";
+const USAGE: &str =
+    "usage: megalink-sim (--ui PATH | --build-ui CHECKOUT) [--apps DIR] [--port PORT]";
 
 struct Options {
     ui: PathBuf,
@@ -18,8 +19,7 @@ struct Options {
     port: u16,
 }
 
-fn options() -> io::Result<Options> {
-    let mut args = std::env::args_os().skip(1);
+fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Options> {
     let mut ui = None;
     let mut apps = None;
     let mut port = 0;
@@ -253,8 +253,8 @@ fn signals() -> io::Result<OwnedFd> {
     }
 }
 
-pub fn run() -> io::Result<()> {
-    let options = options()?;
+pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let options = options(args)?;
     let signals = signals()?;
     let dir = RunDir::new()?;
     let _engines = crate::fixtures::Engines::start(&dir.0.join("engines"))?;

@@ -1,9 +1,13 @@
+#[cfg(target_os = "linux")]
+mod dashboard;
 mod keyboard;
 mod layout;
+#[cfg(target_os = "linux")]
+mod status;
 
 use megalink_client::{Link, describe};
 use megalink_proto::{Body, Decoder, FramePull, Key, KeyAction, SessionAccess, Wake};
-use minifb::{InputCallback, Key as PcKey, MouseButton, MouseMode, Window, WindowOptions};
+use minifb::{InputCallback, Key as PcKey, MouseButton, MouseMode, Scale, Window, WindowOptions};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -15,13 +19,16 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: megalink-viewer [-s SERIAL | --connect HOST:PORT | --wifi HOST:PORT] [--photo PNG | --bare]";
+const USAGE: &str = "usage: megalink-viewer [-s SERIAL | --connect HOST:PORT | --wifi HOST:PORT] [--photo PNG | --bare | --layout compact|handheld|rail|split|wide] [--ui-checkout PATH]";
 
+#[derive(Clone)]
 struct Options {
     serial: Option<String>,
     address: Option<String>,
     wifi: Option<String>,
     photo: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    ui_checkout: Option<PathBuf>,
 }
 
 impl Options {
@@ -31,6 +38,8 @@ impl Options {
             address: None,
             wifi: None,
             photo: None,
+            #[cfg(target_os = "linux")]
+            ui_checkout: None,
         };
         let mut args = std::env::args().skip(1);
         let mut bare = false;
@@ -40,6 +49,8 @@ impl Options {
                 "--connect" => options.address = Some(args.next().ok_or(USAGE)?),
                 "--wifi" => options.wifi = Some(args.next().ok_or(USAGE)?),
                 "--photo" => options.photo = Some(args.next().ok_or(USAGE)?.into()),
+                #[cfg(target_os = "linux")]
+                "--ui-checkout" => options.ui_checkout = Some(args.next().ok_or(USAGE)?.into()),
                 "--bare" => bare = true,
                 "-h" | "--help" => return Ok(None),
                 _ => return Err(USAGE.into()),
@@ -99,12 +110,10 @@ fn session(
         Link::open(options.serial, options.address, "megalink-viewer")?
     };
     let access = link.welcome().access();
-    if wifi {
-        latest
-            .lock()
-            .map_err(|_| "viewer state unavailable")?
-            .access = Some(access);
-    }
+    latest
+        .lock()
+        .map_err(|_| "viewer state unavailable")?
+        .access = Some(access);
     if !wifi {
         let _ = link.done(Body::Wake(Wake {}), Duration::from_secs(3));
         let _ = link.done(
@@ -192,11 +201,43 @@ fn composed(name: &str) -> bool {
     name.starts_with("char:") || name.starts_with("ctrl:") || name.starts_with("alt:")
 }
 
-fn run(options: Options) -> Result<(), String> {
+enum SessionEnd {
+    Closed,
+    #[cfg(target_os = "linux")]
+    Rebuild,
+}
+
+fn run(
+    options: Options,
+    #[cfg(target_os = "linux")] mut header: Option<dashboard::SessionStatus>,
+) -> Result<SessionEnd, String> {
+    let simulator_layout = options.address.is_some() && options.photo.is_none();
     let layout = layout::Layout::open(options.photo.as_deref()).map_err(|e| e.to_string())?;
     let (width, height) = layout.size();
-    let mut window = Window::new("megaLink", width, height, WindowOptions::default())
-        .map_err(|e| e.to_string())?;
+    let mut title: String = if simulator_layout {
+        "megaLink · Simulator".into()
+    } else {
+        "megaLink".into()
+    };
+    let scale = if simulator_layout {
+        Scale::X2
+    } else {
+        Scale::X1
+    };
+    #[cfg(target_os = "linux")]
+    let header_height = if header.is_some() { 38 } else { 0 };
+    #[cfg(not(target_os = "linux"))]
+    let header_height = 0;
+    let mut window = Window::new(
+        &title,
+        width,
+        height + header_height,
+        WindowOptions {
+            scale,
+            ..WindowOptions::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
     window.set_target_fps(60);
     let edges = Edges::default();
     window.set_input_callback(Box::new(KeyboardInput(edges.clone())));
@@ -213,9 +254,11 @@ fn run(options: Options) -> Result<(), String> {
         }
     });
     let mut buffer = layout.background();
+    let mut with_header = vec![0; width * (height + header_height)];
     let mut sequence = 0;
-    let mut title = String::from("megaLink");
     let mut view_only = false;
+    #[cfg(target_os = "linux")]
+    let mut session_access = None;
     let mut pressed: HashMap<PcKey, String> = HashMap::new();
     let mut down = HashSet::new();
     let mut mods = keyboard::Modifiers::default();
@@ -230,8 +273,14 @@ fn run(options: Options) -> Result<(), String> {
                     layout.place(&frame.pixels, &mut buffer);
                 }
                 if let Some(access) = frame.access.take() {
-                    title = format!("megaLink · {}", access.label());
                     view_only = access == SessionAccess::View;
+                    if !simulator_layout {
+                        title = format!("megaLink · {}", access.label());
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        session_access = Some(access);
+                    }
                     window.set_title(&title);
                 }
                 if let Some(status) = frame.status.take() {
@@ -240,10 +289,35 @@ fn run(options: Options) -> Result<(), String> {
                     }
                     window.set_title(&format!("{title} · {status}"));
                 }
+                if frame.stopped {
+                    return Ok(SessionEnd::Closed);
+                }
+            }
+            let mut pixels = &buffer[..];
+            #[cfg(target_os = "linux")]
+            if let Some(header) = &mut header {
+                let (bar, body) = with_header.split_at_mut(width * header_height);
+                header.paint(
+                    bar,
+                    width,
+                    sequence != 0,
+                    session_access.map(|access| access.label()),
+                );
+                body.copy_from_slice(&buffer);
+                pixels = &with_header;
             }
             window
-                .update_with_buffer(&buffer, width, height)
+                .update_with_buffer(pixels, width, height + header_height)
                 .map_err(|e| e.to_string())?;
+            #[cfg(target_os = "linux")]
+            if let Some(header) = &header {
+                if window.is_key_pressed(PcKey::F11, minifb::KeyRepeat::No) {
+                    return Ok(SessionEnd::Closed);
+                }
+                if header.simulator && window.is_key_pressed(PcKey::F10, minifb::KeyRepeat::No) {
+                    return Ok(SessionEnd::Rebuild);
+                }
+            }
             if view_only {
                 edges.borrow_mut().clear();
                 continue;
@@ -288,8 +362,10 @@ fn run(options: Options) -> Result<(), String> {
             }
             let mouse = window.get_mouse_down(MouseButton::Left);
             if mouse && !mouse_down {
-                mouse_key = window
-                    .get_unscaled_mouse_pos(MouseMode::Discard)
+                let position = window.get_mouse_pos(MouseMode::Discard).and_then(|(x, y)| {
+                    (y >= header_height as f32).then_some((x, y - header_height as f32))
+                });
+                mouse_key = position
                     .and_then(|(x, y)| layout.click(x as usize, y as usize))
                     .and_then(|key| mods.apply(&key));
                 window.set_title(
@@ -314,7 +390,7 @@ fn run(options: Options) -> Result<(), String> {
             }
             mouse_down = mouse;
         }
-        Ok(())
+        Ok(SessionEnd::Closed)
     })();
     stop.store(true, Ordering::Relaxed);
     drop(commands);
@@ -328,16 +404,43 @@ fn main() {
     unsafe {
         std::env::set_var("XMODIFIERS", "@im=none");
     }
-    let result = match Options::parse() {
-        Ok(Some(options)) => run(options),
+    let result = dispatch();
+    if let Err(error) = result {
+        eprintln!("megalink-viewer: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn dispatch() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    match std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+    {
+        Some("--simulator-child") => {
+            return megalink_sim::run(std::env::args_os().skip(2)).map_err(|e| e.to_string());
+        }
+        Some("--device-status") => return dashboard::print_status(std::env::args().skip(2)),
+        _ => {}
+    }
+    match Options::parse() {
+        #[cfg(target_os = "linux")]
+        Ok(Some(options))
+            if options.serial.is_none() && options.address.is_none() && options.wifi.is_none() =>
+        {
+            dashboard::dashboard(options)
+        }
+        Ok(Some(options)) => run(
+            options,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .map(|_| ()),
         Ok(None) => {
             println!("{USAGE}");
             Ok(())
         }
         Err(error) => Err(error),
-    };
-    if let Err(error) = result {
-        eprintln!("megalink-viewer: {error}");
-        std::process::exit(1);
     }
 }

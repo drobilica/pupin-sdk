@@ -865,14 +865,17 @@ dependencies = [
  "prost",
  "pupin-engine",
  "pupin-gfx",
+ "serde_json",
 ]
 
 [[package]]
 name = "megalink-viewer"
 version = "1.1.3"
 dependencies = [
+ "libc",
  "megalink-client",
  "megalink-proto",
+ "megalink-sim",
  "minifb",
  "png",
  "pupin-gfx",

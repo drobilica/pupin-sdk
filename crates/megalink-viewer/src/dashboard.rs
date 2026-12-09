@@ -1,0 +1,723 @@
+use crate::{
+    Options, SessionEnd, layout, run,
+    status::{State, Status},
+};
+use minifb::{InputCallback, Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
+use pupin_gfx::{Canvas, Rgb, font::fonts};
+use std::cell::RefCell;
+use std::io::{BufRead, BufReader, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+
+const WIDTH: usize = 320;
+const HEIGHT: usize = 170;
+const BG: Rgb = Rgb::hex(0x111820);
+const PANEL: Rgb = Rgb::hex(0x253747);
+const INK: Rgb = Rgb::hex(0xecf5fa);
+const MUTED: Rgb = Rgb::hex(0x91a9b9);
+const GREEN: Rgb = Rgb::hex(0x7ae1ab);
+
+#[derive(Clone, Default)]
+struct Device {
+    wifi: String,
+    usb: String,
+    bluetooth: String,
+}
+
+impl Device {
+    fn path() -> Option<PathBuf> {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|dir| Path::new(&dir).join(".config")))
+            .map(|dir| dir.join("megalink-viewer/device"))
+    }
+
+    fn load() -> Self {
+        let config = Self::path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        let mut lines = config.lines();
+        Self {
+            wifi: lines.next().unwrap_or_default().into(),
+            usb: lines.next().unwrap_or_default().into(),
+            bluetooth: lines.next().unwrap_or_default().into(),
+        }
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let path = Self::path().ok_or("No configuration directory")?;
+        std::fs::create_dir_all(path.parent().ok_or("Invalid device settings path")?)
+            .and_then(|()| {
+                std::fs::write(
+                    path,
+                    format!("{}\n{}\n{}\n", self.wifi, self.usb, self.bluetooth),
+                )
+            })
+            .map_err(|error| format!("Saving device settings: {error}"))
+    }
+
+    fn status(&self) -> Status {
+        Status::read(
+            nonempty(&self.usb),
+            nonempty(&self.wifi),
+            nonempty(&self.bluetooth),
+        )
+    }
+}
+
+fn nonempty(value: &str) -> Option<&str> {
+    (!value.is_empty()).then_some(value)
+}
+
+pub fn print_status(args: impl Iterator<Item = String>) -> Result<(), String> {
+    const HELP: &str =
+        "usage: pupin device status [--wifi HOST:PORT] [-s ADB_SERIAL] [--bluetooth MAC]";
+    let mut device = Device::load();
+    let mut args = args;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            "--wifi" => device.wifi = args.next().ok_or(HELP)?,
+            "-s" => device.usb = args.next().ok_or(HELP)?,
+            "--bluetooth" => device.bluetooth = args.next().ok_or(HELP)?,
+            _ => return Err(HELP.into()),
+        }
+    }
+    let status = device.status();
+    for (name, state) in status.entries() {
+        let suffix = if matches!(name, "BT" | "BLE") {
+            " (megaLink unavailable)"
+        } else {
+            ""
+        };
+        println!("{name}: {}{suffix}", state.label());
+    }
+    if let Some(serial) = status.usb_serial {
+        println!("USB serial: {serial}");
+    }
+    if status.bluetooth_paired {
+        println!("Bluetooth peer paired");
+    }
+    Ok(())
+}
+
+struct Simulator(Child);
+type Launch = Result<(Options, Option<Simulator>), String>;
+
+impl Simulator {
+    fn start(checkout: &Path, cancel: &AtomicBool) -> Result<(Self, String), String> {
+        let mut sim = Self(
+            Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+                .args(["--simulator-child", "--build-ui"])
+                .arg(checkout)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .map_err(|error| format!("Starting simulator: {error}"))?,
+        );
+        let mut errors = sim
+            .0
+            .stderr
+            .take()
+            .ok_or("No simulator diagnostics output")?;
+        let diagnostics = worker(move || {
+            let mut text = String::new();
+            let _ = errors.read_to_string(&mut text);
+            text
+        });
+        let mut address = String::new();
+        let output = sim.0.stdout.take().ok_or("No simulator readiness output")?;
+        let mut fd = libc::pollfd {
+            fd: output.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                // SAFETY: the unreaped child owns this process group.
+                unsafe {
+                    libc::kill(-(sim.0.id() as i32), libc::SIGTERM);
+                }
+                return Err("Simulator launch cancelled".into());
+            }
+            // SAFETY: fd refers to the open stdout pipe for the simulator.
+            match unsafe { libc::poll(&mut fd, 1, 100) } {
+                0 => {}
+                n if n > 0 => break,
+                _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+                _ => {
+                    return Err(format!(
+                        "Waiting for simulator: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+            }
+        }
+        BufReader::new(output)
+            .read_line(&mut address)
+            .map_err(|error| error.to_string())?;
+        let endpoint = address
+            .trim()
+            .parse::<std::net::SocketAddr>()
+            .ok()
+            .filter(|endpoint| endpoint.ip().is_loopback())
+            .ok_or_else(|| {
+                let output = diagnostics
+                    .recv_timeout(Duration::from_secs(1))
+                    .unwrap_or_default();
+                if output.trim().is_empty() {
+                    "Simulator exited before reporting a loopback address".into()
+                } else {
+                    output
+                }
+            })?;
+        Ok((sim, endpoint.to_string()))
+    }
+}
+
+impl Drop for Simulator {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(None)) {
+            return;
+        }
+        // SAFETY: the child has not been reaped and its PID still identifies it.
+        unsafe {
+            libc::kill(self.0.id() as i32, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if !matches!(self.0.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct TextInput(Rc<RefCell<String>>);
+
+impl InputCallback for TextInput {
+    fn add_char(&mut self, code: u32) {
+        if let Some(ch) = char::from_u32(code).filter(|ch| ch.is_ascii_graphic()) {
+            self.0.borrow_mut().push(ch);
+        }
+    }
+
+    fn set_key_state(&mut self, _: Key, _: bool) {}
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Simulator,
+    Wifi,
+    Usb,
+}
+
+enum Page {
+    Home,
+    Connect,
+    Diagnostics {
+        lines: Vec<String>,
+        offset: usize,
+        reconnect: bool,
+    },
+}
+
+enum Poll<T> {
+    Pending,
+    Ready(T),
+}
+
+fn poll<T>(job: &mpsc::Receiver<T>) -> Option<Poll<T>> {
+    match job.try_recv() {
+        Ok(result) => Some(Poll::Ready(result)),
+        Err(mpsc::TryRecvError::Empty) => Some(Poll::Pending),
+        Err(mpsc::TryRecvError::Disconnected) => None,
+    }
+}
+
+fn worker<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(run());
+    });
+    receiver
+}
+
+fn diagnostics(error: String, reconnect: bool) -> Page {
+    eprintln!("{error}");
+    let mut lines = Vec::new();
+    for line in error.lines() {
+        let chars: Vec<_> = line.chars().collect();
+        if chars.is_empty() {
+            lines.push(String::new());
+        }
+        for chunk in chars.chunks(37) {
+            lines.push(chunk.iter().collect());
+        }
+    }
+    Page::Diagnostics {
+        lines,
+        offset: 0,
+        reconnect,
+    }
+}
+
+fn text(canvas: &mut Canvas, x: i32, y: i32, value: &str, ink: Rgb) {
+    fonts().s.draw(canvas, x, y, value, ink);
+}
+
+fn button(canvas: &mut Canvas, x: i32, y: i32, width: i32, label: &str) {
+    canvas.fill(x, y, width, 25, PANEL);
+    text(canvas, x + 8, y + 4, label, INK);
+}
+
+fn draw_status(canvas: &mut Canvas, status: &Status) {
+    for (index, (label, state)) in status.entries().into_iter().enumerate() {
+        let x = 10 + index as i32 * 77;
+        let color = match state {
+            State::Connected | State::Active => GREEN,
+            State::Available => INK,
+            _ => MUTED,
+        };
+        canvas.fill(x, 10, 6, 6, color);
+        text(canvas, x + 11, 4, label, color);
+    }
+}
+
+pub struct SessionStatus {
+    device: Device,
+    pub simulator: bool,
+    pub wifi: bool,
+    last: Status,
+    tick: Instant,
+    pending: Option<mpsc::Receiver<Status>>,
+    saved: bool,
+}
+
+impl SessionStatus {
+    fn new(device: Device, simulator: bool, wifi: bool) -> Self {
+        Self {
+            device,
+            simulator,
+            wifi,
+            last: Status::default(),
+            tick: Instant::now(),
+            pending: None,
+            saved: false,
+        }
+    }
+
+    pub fn paint(
+        &mut self,
+        target: &mut [u32],
+        width: usize,
+        connected: bool,
+        access: Option<&str>,
+    ) {
+        let mut bar = Canvas::new();
+        bar.clear(BG);
+        if self.simulator {
+            text(&mut bar, 10, 4, "Local simulator", GREEN);
+            text(&mut bar, 10, 20, "F10 Rebuild / F11 Dashboard", MUTED);
+        } else {
+            if connected && !self.saved {
+                self.saved = true;
+                if let Err(error) = self.device.save() {
+                    eprintln!("{error}");
+                }
+            }
+            if let Some(job) = &self.pending {
+                match poll(job) {
+                    Some(Poll::Pending) => {}
+                    Some(Poll::Ready(status)) => {
+                        self.last = status;
+                        self.pending = None;
+                    }
+                    None => self.pending = None,
+                }
+            } else if Instant::now() >= self.tick {
+                let device = self.device.clone();
+                self.pending = Some(worker(move || device.status()));
+                self.tick = Instant::now() + Duration::from_secs(3);
+            }
+            if connected {
+                if self.wifi {
+                    self.last.wifi = State::Active;
+                } else if matches!(self.last.usb, State::Connected | State::Active) {
+                    self.last.usb = State::Active;
+                }
+            }
+            draw_status(&mut bar, &self.last);
+            let active = if self.wifi { "Wi-Fi" } else { "USB" };
+            let message = if connected {
+                format!("{active} in use / {}", access.unwrap_or("Unreported"))
+            } else {
+                format!("Connecting via {active}")
+            };
+            text(&mut bar, 10, 20, &message, INK);
+        }
+        for (index, row) in target.chunks_exact_mut(width).enumerate() {
+            row.fill(layout::rgb565(BG.to565()));
+            let count = width.min(WIDTH);
+            for (pixel, &color) in row[..count].iter_mut().zip(&bar.px[index * WIDTH..]) {
+                *pixel = layout::rgb565(color);
+            }
+        }
+    }
+}
+
+fn checkout(options: &Options) -> Result<PathBuf, String> {
+    if let Some(path) = &options.ui_checkout {
+        return Ok(path.clone());
+    }
+    if let Some(path) = std::env::var_os("PUPIN_WORKSPACE") {
+        return Ok(Path::new(&path).join("pupinUI"));
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .map(|root| root.join("pupinUI"))
+        .ok_or_else(|| "Set --ui-checkout to the pupinUI checkout".into())
+}
+
+fn draw(
+    canvas: &mut Canvas,
+    page: &Page,
+    status: &Status,
+    device: &Device,
+    code: &str,
+    field: usize,
+    busy: bool,
+) {
+    canvas.clear(BG);
+    draw_status(canvas, status);
+    if busy {
+        text(canvas, 10, 43, "Working...", INK);
+        return;
+    }
+    match page {
+        Page::Home => {
+            fonts().m.draw(canvas, 10, 28, "CardputerZero", INK);
+            button(canvas, 10, 66, 300, "Run simulator");
+            button(canvas, 10, 101, 300, "Connect to CardputerZero");
+            if status.bluetooth_paired {
+                text(canvas, 10, 143, "Bluetooth peer paired", MUTED);
+            }
+        }
+        Page::Connect => {
+            for (index, (label, value)) in [
+                ("Wi-Fi", device.wifi.as_str()),
+                ("Code", code),
+                ("USB", device.usb.as_str()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let y = 29 + index as i32 * 24;
+                canvas.fill(10, y, 300, 22, PANEL);
+                let shown = if index == 1 {
+                    "*".repeat(code.len())
+                } else if value.is_empty() && index == 2 {
+                    "Auto".into()
+                } else {
+                    value
+                        .chars()
+                        .rev()
+                        .take(27)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect()
+                };
+                text(
+                    canvas,
+                    16,
+                    y + 2,
+                    label,
+                    if field == index { GREEN } else { MUTED },
+                );
+                text(canvas, 72, y + 2, &shown, INK);
+            }
+            button(canvas, 10, 108, 145, "Connect Wi-Fi");
+            button(canvas, 163, 108, 147, "Connect USB");
+            button(canvas, 10, 139, 89, "Back");
+            text(canvas, 108, 143, "Code for first pairing", MUTED);
+        }
+        Page::Diagnostics { lines, offset, .. } => {
+            for (row, line) in lines.iter().skip(*offset).take(6).enumerate() {
+                text(canvas, 10, 25 + row as i32 * 17, line, INK);
+            }
+            button(canvas, 10, 139, 89, "Back");
+            if lines.len() > 6 {
+                text(canvas, 111, 143, "Up / Down to scroll", MUTED);
+            }
+        }
+    }
+}
+
+fn options_for(options: &Options) -> Options {
+    let mut session = options.clone();
+    session.serial = None;
+    session.address = None;
+    session.wifi = None;
+    session
+}
+
+pub fn dashboard(options: Options) -> Result<(), String> {
+    let mut device = Device::load();
+    let mut page = Page::Home;
+    let mut rebuild = false;
+    loop {
+        let mut window = Window::new(
+            "megaLink · CardputerZero",
+            WIDTH,
+            HEIGHT,
+            WindowOptions {
+                scale: Scale::X2,
+                ..WindowOptions::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        window.set_target_fps(30);
+        let chars = Rc::new(RefCell::new(String::new()));
+        window.set_input_callback(Box::new(TextInput(chars.clone())));
+        let mut canvas = Canvas::new();
+        let mut pixels = vec![0; WIDTH * HEIGHT];
+        let mut mouse_down = false;
+        let mut field = 0;
+        let mut code = String::new();
+        let mut status = Status::default();
+        let mut status_job = None;
+        let mut status_tick = Instant::now();
+        let mut job: Option<(mpsc::Receiver<Launch>, bool)> = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut simulator = None;
+        let selected = loop {
+            if !window.is_open() {
+                cancel.store(true, Ordering::Relaxed);
+                if let Some((pending, true)) = job {
+                    let _ = pending.recv_timeout(Duration::from_secs(8));
+                }
+                break None;
+            }
+            if let Some((pending, _)) = &job {
+                match poll(pending) {
+                    Some(Poll::Ready(Ok((session, child)))) => {
+                        simulator = child;
+                        break Some(session);
+                    }
+                    Some(Poll::Ready(Err(error))) => {
+                        page = diagnostics(error, matches!(page, Page::Connect));
+                        job = None;
+                    }
+                    Some(Poll::Pending) => {}
+                    None => {
+                        page =
+                            diagnostics("Launcher stopped".into(), matches!(page, Page::Connect));
+                        job = None;
+                    }
+                }
+            }
+            if let Some(pending) = &status_job {
+                match poll(pending) {
+                    Some(Poll::Ready(value)) => {
+                        status = value;
+                        status_job = None;
+                    }
+                    Some(Poll::Pending) => {}
+                    None => status_job = None,
+                }
+            } else if Instant::now() >= status_tick {
+                let target = device.clone();
+                status_job = Some(worker(move || target.status()));
+                status_tick = Instant::now() + Duration::from_secs(3);
+            }
+            draw(
+                &mut canvas,
+                &page,
+                &status,
+                &device,
+                &code,
+                field,
+                job.is_some(),
+            );
+            for (pixel, &color) in pixels.iter_mut().zip(&canvas.px) {
+                *pixel = layout::rgb565(color);
+            }
+            window
+                .update_with_buffer(&pixels, WIDTH, HEIGHT)
+                .map_err(|e| e.to_string())?;
+            let down = window.get_mouse_down(MouseButton::Left);
+            let click = if down && !mouse_down {
+                window.get_mouse_pos(MouseMode::Discard)
+            } else {
+                None
+            };
+            mouse_down = down;
+            if job.is_some() {
+                chars.borrow_mut().clear();
+                continue;
+            }
+            let mut action = None;
+            if rebuild {
+                action = Some(Action::Simulator);
+                rebuild = false;
+            }
+            let escape = window.is_key_pressed(Key::Escape, KeyRepeat::No);
+            match &mut page {
+                Page::Home => {
+                    if escape {
+                        break None;
+                    }
+                    if let Some((_, y)) = click {
+                        if (66.0..91.0).contains(&y) {
+                            action = Some(Action::Simulator);
+                        }
+                        if (101.0..126.0).contains(&y) {
+                            page = Page::Connect;
+                        }
+                    }
+                }
+                Page::Connect => {
+                    let mut input = chars.borrow_mut();
+                    if window.is_key_pressed(Key::Tab, KeyRepeat::No) {
+                        field = (field + 1) % 3;
+                    }
+                    let target = match field {
+                        0 => &mut device.wifi,
+                        1 => &mut code,
+                        _ => &mut device.usb,
+                    };
+                    if window.is_key_pressed(Key::Backspace, KeyRepeat::Yes) {
+                        target.pop();
+                    }
+                    let limit: usize = if field == 1 { 8 } else { 255 };
+                    target.extend(
+                        input
+                            .drain(..)
+                            .filter(|ch| field != 1 || ch.is_ascii_digit())
+                            .take(limit.saturating_sub(target.len())),
+                    );
+                    if window.is_key_pressed(Key::Enter, KeyRepeat::No) {
+                        action = Some(if field == 2 {
+                            Action::Usb
+                        } else {
+                            Action::Wifi
+                        });
+                    }
+                    if let Some((x, y)) = click {
+                        if (29.0..99.0).contains(&y) {
+                            field = ((y as usize - 29) / 24).min(2);
+                        }
+                        if (108.0..133.0).contains(&y) {
+                            action = Some(if x < 160.0 { Action::Wifi } else { Action::Usb });
+                        }
+                        if x < 100.0 && y >= 139.0 {
+                            page = Page::Home;
+                        }
+                    }
+                    if escape {
+                        page = Page::Home;
+                    }
+                }
+                Page::Diagnostics {
+                    lines,
+                    offset,
+                    reconnect,
+                } => {
+                    if window.is_key_pressed(Key::Up, KeyRepeat::Yes) {
+                        *offset = offset.saturating_sub(1);
+                    }
+                    if window.is_key_pressed(Key::Down, KeyRepeat::Yes) {
+                        *offset = (*offset + 1).min(lines.len().saturating_sub(6));
+                    }
+                    if escape || click.is_some_and(|(x, y)| x < 100.0 && y >= 139.0) {
+                        page = if *reconnect {
+                            Page::Connect
+                        } else {
+                            Page::Home
+                        };
+                    }
+                }
+            }
+            chars.borrow_mut().clear();
+            if let Some(action) = action {
+                let mut session = options_for(&options);
+                let target = device.clone();
+                let pair_code = std::mem::take(&mut code);
+                let cancelled = cancel.clone();
+                job = Some((
+                    worker(move || -> Result<_, String> {
+                        match action {
+                            Action::Simulator => {
+                                let (child, endpoint) =
+                                    Simulator::start(&checkout(&session)?, &cancelled)?;
+                                session.address = Some(endpoint);
+                                Ok((session, Some(child)))
+                            }
+                            Action::Wifi => {
+                                if target.wifi.is_empty() {
+                                    return Err("Enter the Cardputer Wi-Fi address and port".into());
+                                }
+                                if !pair_code.is_empty() {
+                                    megalink_client::pair_wifi(
+                                        &target.wifi,
+                                        &pair_code,
+                                        "Desktop viewer",
+                                    )?;
+                                }
+                                session.wifi = Some(target.wifi);
+                                Ok((session, None))
+                            }
+                            Action::Usb => {
+                                let status = target.status();
+                                let serial = status.usb_serial.ok_or(
+                                    "Connect one Cardputer via USB ADB or enter its serial",
+                                )?;
+                                session.serial = Some(serial);
+                                Ok((session, None))
+                            }
+                        }
+                    }),
+                    matches!(action, Action::Simulator),
+                ));
+            }
+        };
+        drop(window);
+        let Some(session) = selected else {
+            return Ok(());
+        };
+        if let Some(serial) = &session.serial {
+            device.usb = serial.clone();
+        }
+        let header =
+            SessionStatus::new(device.clone(), simulator.is_some(), session.wifi.is_some());
+        page = match run(session, Some(header)) {
+            Ok(SessionEnd::Rebuild) => {
+                rebuild = true;
+                Page::Home
+            }
+            Ok(SessionEnd::Closed) => Page::Home,
+            Err(error) => diagnostics(error, simulator.is_none()),
+        };
+        drop(simulator);
+    }
+}

@@ -12,3 +12,7 @@ megalink-proto = { path = "../megalink-proto" }
 pupin-gfx = { path = "../pupin-gfx", default-features = false }
 minifb = { version = "0.29", default-features = false, features = ["x11"] }
 png = "0.17"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+megalink-sim = { path = "../megalink-sim" }

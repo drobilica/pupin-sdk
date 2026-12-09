@@ -14,3 +14,4 @@ megalink-server = { path = "../megalink-server" }
 pupin-engine = { path = "../pupin-engine" }
 pupin-gfx = { path = "../pupin-gfx", default-features = false }
 prost = "0.14"
+serde_json = "1"

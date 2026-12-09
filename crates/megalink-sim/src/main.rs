@@ -1,11 +1,6 @@
 #[cfg(target_os = "linux")]
-mod device;
-#[cfg(target_os = "linux")]
-mod fixtures;
-
-#[cfg(target_os = "linux")]
 fn main() {
-    if let Err(error) = device::run() {
+    if let Err(error) = megalink_sim::run(std::env::args_os().skip(1)) {
         eprintln!("megalink-sim: {error}");
         std::process::exit(1);
     }
