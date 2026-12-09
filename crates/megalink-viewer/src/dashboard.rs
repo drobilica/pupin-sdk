@@ -2,7 +2,7 @@ use crate::{
     Options, SessionEnd, layout, run,
     status::{State, Status},
 };
-use minifb::{InputCallback, Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
+use minifb::{InputCallback, Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use pupin_gfx::{Canvas, Rgb, font::fonts};
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read};
@@ -20,6 +20,27 @@ use std::time::{Duration, Instant};
 
 const WIDTH: usize = 320;
 const HEIGHT: usize = 170;
+const MENU_SCALE: usize = 2;
+pub const WINDOW_WIDTH: usize = WIDTH * MENU_SCALE;
+pub const WINDOW_HEIGHT: usize = HEIGHT * MENU_SCALE;
+
+fn menu_position((x, y): (f32, f32)) -> (f32, f32) {
+    (x / MENU_SCALE as f32, y / MENU_SCALE as f32)
+}
+
+fn paint_menu_pixels(target: &mut [u32], canvas: &Canvas) {
+    for (y, row) in target
+        .as_chunks_mut::<WINDOW_WIDTH>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let source_y = y / MENU_SCALE;
+        for (x, pair) in row.as_chunks_mut::<MENU_SCALE>().0.iter_mut().enumerate() {
+            pair.fill(layout::rgb565(canvas.px[source_y * WIDTH + x]));
+        }
+    }
+}
 const BG: Rgb = Rgb::hex(0x111820);
 const PANEL: Rgb = Rgb::hex(0x253747);
 const INK: Rgb = Rgb::hex(0xecf5fa);
@@ -336,23 +357,13 @@ impl SessionStatus {
         }
     }
 
-    pub fn paint(
-        &mut self,
-        target: &mut [u32],
-        width: usize,
-        connected: bool,
-        access: Option<&str>,
-    ) {
-        let mut bar = Canvas::new();
+    pub fn paint(&mut self, bar: &mut Canvas, connected: bool, access: Option<&str>) {
         bar.clear(BG);
+        button(bar, 6, 2, 49, "Back");
         if self.simulator {
-            text(&mut bar, 10, 4, "Local simulator", GREEN);
-            let action = if self.builds_ui {
-                "Rebuild & restart"
-            } else {
-                "Restart"
-            };
-            text(&mut bar, 10, 20, &format!("F10 {action} / F11 Back"), MUTED);
+            text(bar, 66, 6, "Local simulator", GREEN);
+            let action = if self.builds_ui { "Rebuild" } else { "Restart" };
+            button(bar, 235, 2, 79, action);
         } else {
             if connected && !self.saved {
                 self.saved = true;
@@ -381,7 +392,16 @@ impl SessionStatus {
                     self.last.usb = State::Active;
                 }
             }
-            draw_status(&mut bar, &self.last);
+            for (index, (label, state)) in self.last.entries().into_iter().enumerate() {
+                let x = 66 + index as i32 * 62;
+                let color = match state {
+                    State::Connected | State::Active => GREEN,
+                    State::Available => INK,
+                    _ => MUTED,
+                };
+                bar.fill(x, 10, 6, 6, color);
+                text(bar, x + 10, 4, label, color);
+            }
             let active = if self.wifi { "Wi-Fi" } else { "USB" };
             let message = if connected {
                 format!("{active} in use / {}", access.unwrap_or("Unreported"))
@@ -390,9 +410,9 @@ impl SessionStatus {
             };
             let wake_seen = self.last.wake_advertised();
             text(
-                &mut bar,
+                bar,
                 10,
-                36,
+                45,
                 if wake_seen {
                     "BLE wake advertised"
                 } else {
@@ -400,15 +420,83 @@ impl SessionStatus {
                 },
                 if wake_seen { GREEN } else { MUTED },
             );
-            text(&mut bar, 10, 20, &message, INK);
+            text(bar, 10, 29, &message, INK);
         }
-        for (index, row) in target.chunks_exact_mut(width).enumerate() {
-            row.fill(layout::rgb565(BG.to565()));
-            let count = width.min(WIDTH);
-            for (pixel, &color) in row[..count].iter_mut().zip(&bar.px[index * WIDTH..]) {
-                *pixel = layout::rgb565(color);
+    }
+
+    pub fn height(&self) -> usize {
+        if self.simulator { 29 } else { 63 }
+    }
+
+    pub fn back_at(position: (f32, f32)) -> bool {
+        let (x, y) = menu_position(position);
+        (6.0..55.0).contains(&x) && (2.0..27.0).contains(&y)
+    }
+
+    pub fn restart_at(position: (f32, f32)) -> bool {
+        let (x, y) = menu_position(position);
+        (235.0..314.0).contains(&x) && (2.0..27.0).contains(&y)
+    }
+}
+
+pub struct SessionSurface {
+    pub pixels: Vec<u32>,
+    bar: Canvas,
+    source: (usize, usize),
+    origin: (usize, usize),
+    size: (usize, usize),
+    header_height: usize,
+}
+
+impl SessionSurface {
+    pub fn new(width: usize, height: usize, header_height: usize) -> Self {
+        let header_height = header_height * MENU_SCALE;
+        let space = WINDOW_HEIGHT - header_height;
+        let (w, h) = if WINDOW_WIDTH * height <= space * width {
+            (WINDOW_WIDTH, (WINDOW_WIDTH * height / width).max(1))
+        } else {
+            ((space * width / height).max(1), space)
+        };
+        Self {
+            pixels: vec![layout::rgb565(BG.to565()); WINDOW_WIDTH * WINDOW_HEIGHT],
+            bar: Canvas::new(),
+            source: (width, height),
+            origin: ((WINDOW_WIDTH - w) / 2, header_height + (space - h) / 2),
+            size: (w, h),
+            header_height,
+        }
+    }
+
+    pub fn paint(
+        &mut self,
+        header: &mut SessionStatus,
+        source: &[u32],
+        connected: bool,
+        access: Option<&str>,
+    ) {
+        header.paint(&mut self.bar, connected, access);
+        let header_pixels = self.header_height * WINDOW_WIDTH;
+        paint_menu_pixels(&mut self.pixels[..header_pixels], &self.bar);
+        let ((x, y), (w, h), (source_width, source_height)) = (self.origin, self.size, self.source);
+        for row in 0..h {
+            let start = (y + row) * WINDOW_WIDTH + x;
+            let source_start = row * source_height / h * source_width;
+            for column in 0..w {
+                self.pixels[start + column] = source[source_start + column * source_width / w];
             }
         }
+    }
+
+    pub fn content_position(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let (left, top) = self.origin;
+        let (w, h) = self.size;
+        let (x, y) = (x - left as f32, y - top as f32);
+        ((0.0..w as f32).contains(&x) && (0.0..h as f32).contains(&y)).then(|| {
+            (
+                x * self.source.0 as f32 / w as f32,
+                y * self.source.1 as f32 / h as f32,
+            )
+        })
     }
 }
 
@@ -604,23 +692,21 @@ pub fn dashboard(options: Options) -> Result<(), String> {
         .map(PathBuf::from);
     let mut page = Page::Home;
     let mut rebuild = false;
-    loop {
-        let mut window = Window::new(
-            "megaLink · CardputerZero",
-            WIDTH,
-            HEIGHT,
-            WindowOptions {
-                scale: Scale::X2,
-                ..WindowOptions::default()
-            },
-        )
-        .map_err(|e| e.to_string())?;
+    let mut window = Window::new(
+        "megaLink · CardputerZero",
+        WINDOW_WIDTH,
+        WINDOW_HEIGHT,
+        WindowOptions::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    while window.is_open() {
+        window.set_title("megaLink · CardputerZero");
         window.set_target_fps(30);
         let chars = Rc::new(RefCell::new(String::new()));
         window.set_input_callback(Box::new(TextInput(chars.clone())));
         let mut canvas = Canvas::new();
-        let mut pixels = vec![0; WIDTH * HEIGHT];
-        let mut mouse_down = false;
+        let mut pixels = vec![0; WINDOW_WIDTH * WINDOW_HEIGHT];
+        let mut mouse_down = window.get_mouse_down(MouseButton::Left);
         let mut field = 0;
         let mut code = String::new();
         let mut status = Status::default();
@@ -680,15 +766,13 @@ pub fn dashboard(options: Options) -> Result<(), String> {
                 field,
                 job.is_some(),
             );
-            for (pixel, &color) in pixels.iter_mut().zip(&canvas.px) {
-                *pixel = layout::rgb565(color);
-            }
+            paint_menu_pixels(&mut pixels, &canvas);
             window
-                .update_with_buffer(&pixels, WIDTH, HEIGHT)
+                .update_with_buffer(&pixels, WINDOW_WIDTH, WINDOW_HEIGHT)
                 .map_err(|e| e.to_string())?;
             let down = window.get_mouse_down(MouseButton::Left);
             let click = if down && !mouse_down {
-                window.get_mouse_pos(MouseMode::Discard)
+                window.get_mouse_pos(MouseMode::Discard).map(menu_position)
             } else {
                 None
             };
@@ -864,7 +948,6 @@ pub fn dashboard(options: Options) -> Result<(), String> {
                 ));
             }
         };
-        drop(window);
         let Some(session) = selected else {
             return Ok(());
         };
@@ -877,7 +960,7 @@ pub fn dashboard(options: Options) -> Result<(), String> {
             builds_ui,
             session.wifi.is_some(),
         );
-        page = match run(session, Some(header)) {
+        page = match run(session, Some((&mut window, header))) {
             Ok(SessionEnd::Rebuild) => {
                 rebuild = true;
                 Page::Home
@@ -887,4 +970,5 @@ pub fn dashboard(options: Options) -> Result<(), String> {
         };
         drop(simulator);
     }
+    Ok(())
 }

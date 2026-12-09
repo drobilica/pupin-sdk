@@ -211,7 +211,7 @@ enum SessionEnd {
 
 fn run(
     options: Options,
-    #[cfg(target_os = "linux")] mut header: Option<dashboard::SessionStatus>,
+    #[cfg(target_os = "linux")] mut embedded: Option<(&mut Window, dashboard::SessionStatus)>,
 ) -> Result<SessionEnd, String> {
     let simulator_layout = options.address.is_some() && options.photo.is_none();
     let layout = layout::Layout::open(options.photo.as_deref()).map_err(|e| e.to_string())?;
@@ -227,21 +227,21 @@ fn run(
         Scale::X1
     };
     #[cfg(target_os = "linux")]
-    let header_height = header
-        .as_ref()
-        .map_or(0, |header| if header.simulator { 38 } else { 54 });
+    let (embedded_window, mut header) = embedded.take().unzip();
+    let mut standalone;
+    #[cfg(target_os = "linux")]
+    let window = if let Some(window) = embedded_window {
+        window
+    } else {
+        standalone = session_window(&title, width, height, scale)?;
+        &mut standalone
+    };
     #[cfg(not(target_os = "linux"))]
-    let header_height = 0;
-    let mut window = Window::new(
-        &title,
-        width,
-        height + header_height,
-        WindowOptions {
-            scale,
-            ..WindowOptions::default()
-        },
-    )
-    .map_err(|e| e.to_string())?;
+    let window = {
+        standalone = session_window(&title, width, height, scale)?;
+        &mut standalone
+    };
+    window.set_title(&title);
     window.set_target_fps(60);
     let edges = Edges::default();
     window.set_input_callback(Box::new(KeyboardInput(edges.clone())));
@@ -258,7 +258,10 @@ fn run(
         }
     });
     let mut buffer = layout.background();
-    let mut with_header = vec![0; width * (height + header_height)];
+    #[cfg(target_os = "linux")]
+    let mut surface = header
+        .as_ref()
+        .map(|header| dashboard::SessionSurface::new(width, height, header.height()));
     let mut sequence = 0;
     let mut view_only = false;
     #[cfg(target_os = "linux")]
@@ -266,7 +269,7 @@ fn run(
     let mut pressed: HashMap<PcKey, String> = HashMap::new();
     let mut down = HashSet::new();
     let mut mods = keyboard::Modifiers::default();
-    let mut mouse_down = false;
+    let mut mouse_down = window.get_mouse_down(MouseButton::Left);
     let mut mouse_key: Option<String> = None;
     let result = (|| {
         while window.is_open() {
@@ -297,32 +300,45 @@ fn run(
                     return Ok(SessionEnd::Closed);
                 }
             }
-            let mut pixels = &buffer[..];
             #[cfg(target_os = "linux")]
-            if let Some(header) = &mut header {
-                let (bar, body) = with_header.split_at_mut(width * header_height);
-                header.paint(
-                    bar,
-                    width,
+            if let Some((header, surface)) = header.as_mut().zip(surface.as_mut()) {
+                surface.paint(
+                    header,
+                    &buffer,
                     sequence != 0,
                     session_access.map(|access| access.label()),
                 );
-                body.copy_from_slice(&buffer);
-                pixels = &with_header;
-            }
-            window
-                .update_with_buffer(pixels, width, height + header_height)
-                .map_err(|e| e.to_string())?;
-            #[cfg(target_os = "linux")]
-            if let Some(header) = &header {
-                if window.is_key_pressed(PcKey::F11, minifb::KeyRepeat::No) {
+                window
+                    .update_with_buffer(
+                        &surface.pixels,
+                        dashboard::WINDOW_WIDTH,
+                        dashboard::WINDOW_HEIGHT,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let click = window.get_mouse_down(MouseButton::Left) && !mouse_down;
+                let position = window.get_mouse_pos(MouseMode::Discard);
+                if window.is_key_pressed(PcKey::F11, minifb::KeyRepeat::No)
+                    || click && position.is_some_and(dashboard::SessionStatus::back_at)
+                {
                     return Ok(SessionEnd::Closed);
                 }
-                if header.simulator && window.is_key_pressed(PcKey::F10, minifb::KeyRepeat::No) {
+                if header.simulator
+                    && (window.is_key_pressed(PcKey::F10, minifb::KeyRepeat::No)
+                        || click && position.is_some_and(dashboard::SessionStatus::restart_at))
+                {
                     return Ok(SessionEnd::Rebuild);
                 }
+            } else {
+                window
+                    .update_with_buffer(&buffer, width, height)
+                    .map_err(|e| e.to_string())?;
             }
+            #[cfg(not(target_os = "linux"))]
+            window
+                .update_with_buffer(&buffer, width, height)
+                .map_err(|e| e.to_string())?;
             if view_only {
+                mouse_down = window.get_mouse_down(MouseButton::Left);
                 edges.borrow_mut().clear();
                 continue;
             }
@@ -366,8 +382,11 @@ fn run(
             }
             let mouse = window.get_mouse_down(MouseButton::Left);
             if mouse && !mouse_down {
-                let position = window.get_mouse_pos(MouseMode::Discard).and_then(|(x, y)| {
-                    (y >= header_height as f32).then_some((x, y - header_height as f32))
+                let position = window.get_mouse_pos(MouseMode::Discard);
+                #[cfg(target_os = "linux")]
+                let position = position.and_then(|(x, y)| match &surface {
+                    Some(surface) => surface.content_position(x, y),
+                    None => Some((x, y)),
                 });
                 mouse_key = position
                     .and_then(|(x, y)| layout.click(x as usize, y as usize))
@@ -400,6 +419,24 @@ fn run(
     drop(commands);
     let _ = network.join();
     result
+}
+
+fn session_window(
+    title: &str,
+    width: usize,
+    height: usize,
+    scale: Scale,
+) -> Result<Window, String> {
+    Window::new(
+        title,
+        width,
+        height,
+        WindowOptions {
+            scale,
+            ..WindowOptions::default()
+        },
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn main() {
