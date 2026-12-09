@@ -8,7 +8,9 @@ mod status;
 mod wake_advertisement;
 
 use megalink_client::{Link, describe};
-use megalink_proto::{Body, Decoder, FramePull, Key, KeyAction, SessionAccess, Wake};
+use megalink_proto::{
+    Body, Decoder, FailureCode, FramePull, Key, KeyAction, SessionAccess, StatePull, Wake,
+};
 use minifb::{InputCallback, Key as PcKey, MouseButton, MouseMode, Scale, Window, WindowOptions};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -92,11 +94,64 @@ impl Options {
 
 #[derive(Default)]
 struct Latest {
-    sequence: u64,
+    revision: u64,
     pixels: Vec<u32>,
     status: Option<String>,
+    waiting: Option<FeedWait>,
     stopped: bool,
     access: Option<SessionAccess>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FeedWait {
+    Display,
+    Wifi,
+}
+
+impl FeedWait {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Display => "Display asleep. Waiting for wake",
+            Self::Wifi => "Waiting for Wi-Fi",
+        }
+    }
+}
+
+fn wait_for_feed(latest: &Mutex<Latest>, reason: FeedWait) -> Result<(), String> {
+    let mut shared = latest.lock().map_err(|_| "viewer state unavailable")?;
+    if !shared.pixels.is_empty() {
+        shared.pixels.clear();
+        shared.revision = shared.revision.wrapping_add(1);
+    }
+    shared.waiting = Some(reason);
+    shared.status = None;
+    Ok(())
+}
+
+fn reconnect_wifi(address: &str, stop: &AtomicBool) -> Option<Link> {
+    while !stop.load(Ordering::Relaxed) {
+        let address = address.to_owned();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = sender.send(Link::open_wifi(&address, "megalink-viewer"));
+        });
+        while !stop.load(Ordering::Relaxed) {
+            match receiver.recv_timeout(Duration::from_millis(100)) {
+                Ok(Ok(link)) => return Some(link),
+                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    for _ in 0..20 {
+                        if stop.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+    None
 }
 
 fn session(
@@ -105,30 +160,76 @@ fn session(
     latest: &Mutex<Latest>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
-    let wifi = options.wifi.is_some();
-    let mut link = if let Some(address) = options.wifi {
-        Link::open_wifi(&address, "megalink-viewer")?
-    } else {
-        Link::open(options.serial, options.address, "megalink-viewer")?
-    };
+    if let Some(address) = options.wifi {
+        let mut link = Link::open_wifi(&address, "megalink-viewer")?;
+        loop {
+            let result = read_frames(link, &commands, latest, stop, true);
+            let sleeping = latest
+                .lock()
+                .map_err(|_| "viewer state unavailable")?
+                .waiting
+                == Some(FeedWait::Display);
+            if result.is_ok() || !sleeping || stop.load(Ordering::Relaxed) {
+                return result;
+            }
+            wait_for_feed(latest, FeedWait::Wifi)?;
+            let Some(next) = reconnect_wifi(&address, stop) else {
+                return Ok(());
+            };
+            for _ in commands.try_iter().take(128) {}
+            link = next;
+        }
+    }
+    let mut link = Link::open(options.serial, options.address, "megalink-viewer")?;
+    let _ = link.done(Body::Wake(Wake {}), Duration::from_secs(3));
+    let _ = link.done(
+        Body::Mirror(megalink_proto::Mirror { on: true }),
+        Duration::from_secs(3),
+    );
+    read_frames(link, &commands, latest, stop, false)
+}
+
+fn read_frames(
+    mut link: Link,
+    commands: &mpsc::Receiver<Key>,
+    latest: &Mutex<Latest>,
+    stop: &AtomicBool,
+    wifi: bool,
+) -> Result<(), String> {
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const STATE_INTERVAL: Duration = Duration::from_secs(1);
+
     let access = link.welcome().access();
     latest
         .lock()
         .map_err(|_| "viewer state unavailable")?
         .access = Some(access);
-    if !wifi {
-        let _ = link.done(Body::Wake(Wake {}), Duration::from_secs(3));
-        let _ = link.done(
-            Body::Mirror(megalink_proto::Mirror { on: true }),
-            Duration::from_secs(3),
-        );
-    }
     let mut decoder = Decoder::new();
-    let first_frame = Instant::now() + Duration::from_secs(5);
-    let mut pull = link.send(Body::FramePull(FramePull { full: true }))?;
+    let mut screen_on = !wifi;
+    let mut first_frame = None;
+    let mut frame_request = None;
+    let mut state_request = None;
+    let mut next_state = Instant::now();
+
     while !stop.load(Ordering::Relaxed) {
-        if !decoder.synced() && Instant::now() >= first_frame {
+        let now = Instant::now();
+        if first_frame.is_some_and(|deadline| now >= deadline) {
             return Err("no screen frame received".into());
+        }
+        if state_request.is_some_and(|(_, deadline)| now >= deadline) {
+            return Err("no display state received".into());
+        }
+        if wifi && state_request.is_none() && now >= next_state {
+            let id = link.send(Body::StatePull(StatePull {}))?;
+            state_request = Some((id, now + TIMEOUT));
+            next_state = now + STATE_INTERVAL;
+        }
+        if screen_on && frame_request.is_none() {
+            let full = !decoder.synced();
+            frame_request = Some(link.send(Body::FramePull(FramePull { full }))?);
+            if full {
+                first_frame = Some(now + TIMEOUT);
+            }
         }
         for _ in 0..64 {
             if stop.load(Ordering::Relaxed) {
@@ -136,7 +237,8 @@ fn session(
             }
             match commands.try_recv() {
                 Ok(key) => {
-                    if access != SessionAccess::View {
+                    if access != SessionAccess::View && (screen_on || key.action() == KeyAction::Up)
+                    {
                         link.send(Body::Key(key))?;
                     }
                 }
@@ -147,33 +249,57 @@ fn session(
         let Some(message) = link.receive(Duration::from_millis(16))? else {
             continue;
         };
-        if message.id == pull {
-            let Some(Body::Frame(frame)) = message.body else {
-                return Err(message
-                    .body
-                    .as_ref()
-                    .map_or_else(|| "empty frame reply".into(), describe));
-            };
-            decoder.apply(&frame).map_err(|err| err.to_string())?;
-            {
-                let mut shared = latest.lock().map_err(|_| "viewer state unavailable")?;
-                shared.sequence = frame.seq;
-                shared.pixels.clear();
-                shared.pixels.extend(
-                    decoder
-                        .frame()
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|pixel| layout::rgb565(u16::from_le_bytes(*pixel))),
-                );
+        if state_request.is_some_and(|(id, _)| message.id == id) {
+            state_request = None;
+            match message.body {
+                Some(Body::State(state)) if state.screen_on => {
+                    screen_on = true;
+                    continue;
+                }
+                Some(Body::State(_)) => {}
+                Some(other) => return Err(describe(&other)),
+                None => return Err("empty display state reply".into()),
             }
-            pull = link.send(Body::FramePull(FramePull { full: false }))?;
-        } else if let Some(body @ Body::Failure(_)) = message.body
-            && let Ok(mut shared) = latest.lock()
-        {
-            shared.status = Some(describe(&body));
+        } else if Some(message.id) == frame_request {
+            frame_request = None;
+            match message.body {
+                Some(Body::Frame(frame)) => {
+                    decoder.apply(&frame).map_err(|err| err.to_string())?;
+                    first_frame = None;
+                    let mut shared = latest.lock().map_err(|_| "viewer state unavailable")?;
+                    shared.revision = shared.revision.wrapping_add(1);
+                    shared.waiting = None;
+                    shared.pixels.clear();
+                    shared.pixels.extend(
+                        decoder
+                            .frame()
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|pixel| layout::rgb565(u16::from_le_bytes(*pixel))),
+                    );
+                    continue;
+                }
+                Some(Body::Failure(failure)) if wifi && failure.code() == FailureCode::Busy => {}
+                Some(other) => return Err(describe(&other)),
+                None => return Err("empty frame reply".into()),
+            }
+        } else {
+            if screen_on
+                && let Some(Body::Failure(failure)) = message.body
+                && failure.message != "replaced by a newer frame request"
+                && let Ok(mut shared) = latest.lock()
+            {
+                shared.status = Some(describe(&Body::Failure(failure)));
+            }
+            continue;
         }
+
+        screen_on = false;
+        frame_request = None;
+        first_frame = None;
+        decoder = Decoder::new();
+        wait_for_feed(latest, FeedWait::Display)?;
     }
     Ok(())
 }
@@ -262,7 +388,8 @@ fn run(
     let mut surface = header
         .as_ref()
         .map(|header| dashboard::SessionSurface::new(width, height, header.height()));
-    let mut sequence = 0;
+    let mut revision = 0;
+    let mut waiting = None;
     let mut view_only = false;
     #[cfg(target_os = "linux")]
     let mut session_access = None;
@@ -275,10 +402,17 @@ fn run(
         while window.is_open() {
             {
                 let mut frame = latest.lock().map_err(|_| "viewer state unavailable")?;
-                if sequence != frame.sequence {
-                    sequence = frame.sequence;
-                    layout.place(&frame.pixels, &mut buffer);
+                if revision != frame.revision {
+                    revision = frame.revision;
+                    if frame.pixels.is_empty() {
+                        buffer = layout.background();
+                    } else {
+                        layout.place(&frame.pixels, &mut buffer);
+                    }
                 }
+                let waiting_changed = waiting != frame.waiting;
+                waiting = frame.waiting;
+                let new_access = frame.access.is_some();
                 if let Some(access) = frame.access.take() {
                     view_only = access == SessionAccess::View;
                     if !simulator_layout {
@@ -288,7 +422,9 @@ fn run(
                     {
                         session_access = Some(access);
                     }
-                    window.set_title(&title);
+                }
+                if waiting_changed || new_access {
+                    window.set_title(&session_title(&title, waiting));
                 }
                 if let Some(status) = frame.status.take() {
                     if frame.stopped {
@@ -305,8 +441,9 @@ fn run(
                 surface.paint(
                     header,
                     &buffer,
-                    sequence != 0,
+                    revision != 0 && waiting.is_none(),
                     session_access.map(|access| access.label()),
+                    waiting.map(FeedWait::label),
                 );
                 window
                     .update_with_buffer(
@@ -391,11 +528,10 @@ fn run(
                 mouse_key = position
                     .and_then(|(x, y)| layout.click(x as usize, y as usize))
                     .and_then(|key| mods.apply(&key));
-                window.set_title(
-                    &mods
-                        .layer()
-                        .map_or_else(|| title.clone(), |layer| format!("{title} · {layer}")),
-                );
+                window.set_title(&mods.layer().map_or_else(
+                    || session_title(&title, waiting),
+                    |layer| format!("{} · {layer}", session_title(&title, waiting)),
+                ));
                 if let Some(key) = &mouse_key {
                     if composed(key) {
                         send(&commands, key, KeyAction::Tap)?;
@@ -419,6 +555,13 @@ fn run(
     drop(commands);
     let _ = network.join();
     result
+}
+
+fn session_title(title: &str, waiting: Option<FeedWait>) -> String {
+    waiting.map_or_else(
+        || title.to_owned(),
+        |reason| format!("{title} · {}", reason.label()),
+    )
 }
 
 fn session_window(

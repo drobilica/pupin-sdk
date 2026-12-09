@@ -357,7 +357,13 @@ impl SessionStatus {
         }
     }
 
-    pub fn paint(&mut self, bar: &mut Canvas, connected: bool, access: Option<&str>) {
+    pub fn paint(
+        &mut self,
+        bar: &mut Canvas,
+        connected: bool,
+        access: Option<&str>,
+        waiting: Option<&str>,
+    ) {
         bar.clear(BG);
         button(bar, 6, 2, 49, "Back");
         if self.simulator {
@@ -420,7 +426,7 @@ impl SessionStatus {
                 },
                 if wake_seen { GREEN } else { MUTED },
             );
-            text(bar, 10, 29, &message, INK);
+            text(bar, 10, 29, waiting.unwrap_or(&message), INK);
         }
     }
 
@@ -473,8 +479,9 @@ impl SessionSurface {
         source: &[u32],
         connected: bool,
         access: Option<&str>,
+        waiting: Option<&str>,
     ) {
-        header.paint(&mut self.bar, connected, access);
+        header.paint(&mut self.bar, connected, access, waiting);
         let header_pixels = self.header_height * WINDOW_WIDTH;
         paint_menu_pixels(&mut self.pixels[..header_pixels], &self.bar);
         let ((x, y), (w, h), (source_width, source_height)) = (self.origin, self.size, self.source);
