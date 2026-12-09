@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 mod dashboard;
+#[cfg(test)]
+mod frame_tests;
 mod keyboard;
 mod layout;
 #[cfg(target_os = "linux")]
@@ -165,6 +167,19 @@ fn connect_wifi(
     Ok(None)
 }
 
+enum FeedError {
+    Transport(String),
+    Protocol(String),
+}
+
+impl FeedError {
+    fn message(self) -> String {
+        match self {
+            Self::Transport(message) | Self::Protocol(message) => message,
+        }
+    }
+}
+
 fn session(
     options: Options,
     commands: mpsc::Receiver<Key>,
@@ -176,14 +191,11 @@ fn session(
             return Ok(());
         };
         loop {
-            let result = read_frames(link, &commands, latest, stop, true);
-            let sleeping = latest
-                .lock()
-                .map_err(|_| "viewer state unavailable")?
-                .waiting
-                == Some(FeedWait::Display);
-            if result.is_ok() || !sleeping || stop.load(Ordering::Relaxed) {
-                return result;
+            match read_frames(link, &commands, latest, stop, true) {
+                Ok(()) => return Ok(()),
+                Err(FeedError::Protocol(message)) => return Err(message),
+                Err(FeedError::Transport(_)) if stop.load(Ordering::Relaxed) => return Ok(()),
+                Err(FeedError::Transport(_)) => {}
             }
             let Some(next) = connect_wifi(&address, latest, stop)? else {
                 return Ok(());
@@ -198,7 +210,7 @@ fn session(
         Body::Mirror(megalink_proto::Mirror { on: true }),
         Duration::from_secs(3),
     );
-    read_frames(link, &commands, latest, stop, false)
+    read_frames(link, &commands, latest, stop, false).map_err(FeedError::message)
 }
 
 fn read_frames(
@@ -207,38 +219,59 @@ fn read_frames(
     latest: &Mutex<Latest>,
     stop: &AtomicBool,
     wifi: bool,
-) -> Result<(), String> {
+) -> Result<(), FeedError> {
     const TIMEOUT: Duration = Duration::from_secs(5);
     const STATE_INTERVAL: Duration = Duration::from_secs(1);
 
     let access = link.welcome().access();
     latest
         .lock()
-        .map_err(|_| "viewer state unavailable")?
+        .map_err(|_| FeedError::Protocol("viewer state unavailable".into()))?
         .access = Some(access);
     let mut decoder = Decoder::new();
-    let mut screen_on = !wifi;
+    let mut screen_on = true;
     let mut first_frame = None;
     let mut frame_request = None;
     let mut state_request = None;
     let mut next_state = Instant::now();
+    let mut last_frame: Option<Instant> = None;
+    let mut state_failed = false;
 
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         if first_frame.is_some_and(|deadline| now >= deadline) {
-            return Err("no screen frame received".into());
+            return Err(FeedError::Transport("no screen frame received".into()));
         }
         if state_request.is_some_and(|(_, deadline)| now >= deadline) {
-            return Err("no display state received".into());
+            state_request = None;
+            state_failed = true;
+        }
+        if state_failed {
+            state_failed = false;
+            next_state = now + STATE_INTERVAL;
+            if !screen_on
+                || (decoder.synced()
+                    && last_frame.is_some_and(|frame| now.duration_since(frame) >= TIMEOUT))
+            {
+                screen_on = true;
+                frame_request = None;
+                first_frame = None;
+                decoder = Decoder::new();
+            }
         }
         if wifi && state_request.is_none() && now >= next_state {
-            let id = link.send(Body::StatePull(StatePull {}))?;
+            let id = link
+                .send(Body::StatePull(StatePull {}))
+                .map_err(FeedError::Transport)?;
             state_request = Some((id, now + TIMEOUT));
             next_state = now + STATE_INTERVAL;
         }
         if screen_on && frame_request.is_none() {
             let full = !decoder.synced();
-            frame_request = Some(link.send(Body::FramePull(FramePull { full }))?);
+            frame_request = Some(
+                link.send(Body::FramePull(FramePull { full }))
+                    .map_err(FeedError::Transport)?,
+            );
             if full {
                 first_frame = Some(now + TIMEOUT);
             }
@@ -251,14 +284,17 @@ fn read_frames(
                 Ok(key) => {
                     if access != SessionAccess::View && (screen_on || key.action() == KeyAction::Up)
                     {
-                        link.send(Body::Key(key))?;
+                        link.send(Body::Key(key)).map_err(FeedError::Transport)?;
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             }
         }
-        let Some(message) = link.receive(Duration::from_millis(16))? else {
+        let Some(message) = link
+            .receive(Duration::from_millis(16))
+            .map_err(FeedError::Transport)?
+        else {
             continue;
         };
         if state_request.is_some_and(|(id, _)| message.id == id) {
@@ -269,16 +305,23 @@ fn read_frames(
                     continue;
                 }
                 Some(Body::State(_)) => {}
-                Some(other) => return Err(describe(&other)),
-                None => return Err("empty display state reply".into()),
+                _ => {
+                    state_failed = true;
+                    continue;
+                }
             }
         } else if Some(message.id) == frame_request {
             frame_request = None;
             match message.body {
                 Some(Body::Frame(frame)) => {
-                    decoder.apply(&frame).map_err(|err| err.to_string())?;
+                    decoder
+                        .apply(&frame)
+                        .map_err(|err| FeedError::Protocol(err.to_string()))?;
+                    last_frame = Some(Instant::now());
                     first_frame = None;
-                    let mut shared = latest.lock().map_err(|_| "viewer state unavailable")?;
+                    let mut shared = latest
+                        .lock()
+                        .map_err(|_| FeedError::Protocol("viewer state unavailable".into()))?;
                     shared.revision = shared.revision.wrapping_add(1);
                     shared.waiting = None;
                     shared.pixels.clear();
@@ -293,8 +336,8 @@ fn read_frames(
                     continue;
                 }
                 Some(Body::Failure(failure)) if wifi && failure.code() == FailureCode::Busy => {}
-                Some(other) => return Err(describe(&other)),
-                None => return Err("empty frame reply".into()),
+                Some(other) => return Err(FeedError::Protocol(describe(&other))),
+                None => return Err(FeedError::Protocol("empty frame reply".into())),
             }
         } else {
             if screen_on
@@ -311,7 +354,7 @@ fn read_frames(
         frame_request = None;
         first_frame = None;
         decoder = Decoder::new();
-        wait_for_feed(latest, FeedWait::Display)?;
+        wait_for_feed(latest, FeedWait::Display).map_err(FeedError::Protocol)?;
     }
     Ok(())
 }
