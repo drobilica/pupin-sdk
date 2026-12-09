@@ -340,6 +340,9 @@ impl Host {
 
     fn call(&mut self, conn: usize, data: &[u8], control: bool, now: Instant) -> Body {
         let served = self.conns[conn].served;
+        if self.served[served].engine.requires_device_user(data) && !self.conns[conn].from_device_ui {
+            return failure(FailureCode::Unsupported, "this action requires the device user");
+        }
         if self.served[served].engine.needs_control(data) && !control {
             return failure(FailureCode::BadRequest, "this call needs control: set the control flag");
         }

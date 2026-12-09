@@ -782,3 +782,30 @@ fn watched_link_orders_events_around_snapshots() {
     server.join().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+struct DeviceOnly;
+
+impl Engine for DeviceOnly {
+    fn name(&self) -> &'static str { "test" }
+    fn needs_control(&self, _: &[u8]) -> bool { true }
+    fn requires_device_user(&self, _: &[u8]) -> bool { true }
+    fn handle(&mut self, _: &[u8], _: Instant) -> Result<Outcome, Refusal> {
+        Ok(Outcome::reply(vec![]))
+    }
+}
+
+#[test]
+fn a_device_only_call_is_refused_to_other_clients() {
+    let (path, host) = start("device-only", Setup::default(), Box::new(DeviceOnly));
+    let mut client = Client::at(&path).unwrap();
+    assert_eq!(refused(client.call("test", vec![], true, WAIT)), FailureCode::Unsupported);
+    drop(client);
+    host.join().unwrap();
+
+    let me = unsafe { libc::getuid() };
+    let (path, host) = start("device-only-local", Setup { device_uid: me, ..Setup::default() }, Box::new(DeviceOnly));
+    let mut client = Client::at(&path).unwrap();
+    assert!(client.call("test", vec![], true, WAIT).is_ok());
+    drop(client);
+    host.join().unwrap();
+}

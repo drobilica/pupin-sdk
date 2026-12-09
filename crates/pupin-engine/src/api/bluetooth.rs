@@ -12,7 +12,7 @@ const TEXT_WATCH_SECS: u32 = 30;
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Call {
-    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
+    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12")]
     pub op: Option<Op>,
 }
 
@@ -42,6 +42,8 @@ pub enum Op {
     Reset(Reset),
     #[prost(message, tag = "11")]
     Watch(Watch),
+    #[prost(message, tag = "12")]
+    TrackerSound(TrackerSound),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -104,6 +106,12 @@ pub struct Forget {
 #[derive(Clone, PartialEq, Message)]
 pub struct Reset {}
 
+#[derive(Clone, PartialEq, Message)]
+pub struct TrackerSound {
+    #[prost(string, tag = "1")]
+    pub address: String,
+}
+
 /// Listens for item trackers for `seconds` (0: [`WATCH_SECS`], at most [`WATCH_MAX_SECS`]),
 /// following each through its address changes and judging which stay with you. A Watch while
 /// one runs extends it, never shortens it, and keeps what it heard. `StopScan` ends it.
@@ -129,6 +137,7 @@ pub enum Job {
     Forgetting = 8,
     Resetting = 9,
     Watching = 10,
+    TrackerSound = 11,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
@@ -297,6 +306,10 @@ pub struct State {
     /// What the watch heard, those to warn about first, then by signal.
     #[prost(message, repeated, tag = "11")]
     pub trackers: Vec<Tracker>,
+    #[prost(bool, tag = "12")]
+    pub tracker_sound_supported: bool,
+    #[prost(string, tag = "13")]
+    pub tracker_sound_address: String,
 }
 
 /// A job finished; an empty `error` is success.
@@ -361,6 +374,7 @@ fn job_name(job: Job) -> &'static str {
         Job::Forgetting => "forgetting",
         Job::Resetting => "resetting",
         Job::Watching => "watching",
+        Job::TrackerSound => "tracker sound",
     }
 }
 
@@ -441,6 +455,7 @@ fn job_of(op: &Op) -> Option<(Job, &str)> {
         Op::Forget(f) => (Job::Forgetting, f.address.as_str()),
         Op::Reset(_) => (Job::Resetting, ""),
         Op::Watch(_) => (Job::Watching, ""),
+        Op::TrackerSound(t) => (Job::TrackerSound, t.address.as_str()),
         Op::StopScan(_) | Op::Answer(_) => return None,
     })
 }

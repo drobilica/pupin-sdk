@@ -45,6 +45,10 @@ pub trait Engine {
     /// Whether `call` changes something, so only the controlling client may make it.
     fn needs_control(&self, call: &[u8]) -> bool;
 
+    fn requires_device_user(&self, _call: &[u8]) -> bool {
+        false
+    }
+
     fn handle(&mut self, call: &[u8], now: Instant) -> Result<Outcome, Refusal>;
 
     /// Descriptors the engine waits on (uevents, D-Bus, ...); [`Engine::ready`] runs when one
