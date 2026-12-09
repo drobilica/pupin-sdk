@@ -2,7 +2,9 @@ use crate::{
     Options, SessionEnd, layout, run,
     status::{State, Status},
 };
-use minifb::{InputCallback, Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
+use minifb::{
+    InputCallback, Key, KeyRepeat, MouseButton, MouseMode, ScaleMode, Window, WindowOptions,
+};
 use pupin_gfx::{Canvas, Rgb, font::fonts};
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read};
@@ -28,13 +30,9 @@ fn menu_position((x, y): (f32, f32)) -> (f32, f32) {
     (x / MENU_SCALE as f32, y / MENU_SCALE as f32)
 }
 
-fn paint_menu_pixels(target: &mut [u32], canvas: &Canvas) {
-    for (y, row) in target
-        .as_chunks_mut::<WINDOW_WIDTH>()
-        .0
-        .iter_mut()
-        .enumerate()
-    {
+fn paint_menu_pixels(target: &mut [u32], stride: usize, canvas: &Canvas) {
+    for (y, row) in target.chunks_exact_mut(stride).enumerate() {
+        let row = &mut row[..WINDOW_WIDTH];
         let source_y = y / MENU_SCALE;
         for (x, pair) in row.as_chunks_mut::<MENU_SCALE>().0.iter_mut().enumerate() {
             pair.fill(layout::rgb565(canvas.px[source_y * WIDTH + x]));
@@ -447,6 +445,7 @@ impl SessionStatus {
 
 pub struct SessionSurface {
     pub pixels: Vec<u32>,
+    pub window_size: (usize, usize),
     bar: Canvas,
     source: (usize, usize),
     origin: (usize, usize),
@@ -455,38 +454,67 @@ pub struct SessionSurface {
 }
 
 impl SessionSurface {
-    pub fn new(width: usize, height: usize, header_height: usize) -> Self {
-        let header_height = header_height * MENU_SCALE;
-        let space = WINDOW_HEIGHT - header_height;
-        let (w, h) = if WINDOW_WIDTH * height <= space * width {
-            (WINDOW_WIDTH, (WINDOW_WIDTH * height / width).max(1))
+    pub fn new(
+        width: usize,
+        height: usize,
+        header: Option<&SessionStatus>,
+        available: (usize, usize),
+    ) -> Self {
+        let header_height = header.map_or(0, |header| header.height() * MENU_SCALE);
+        let (window_size, size) = if header.is_some_and(|header| header.simulator) {
+            let space = WINDOW_HEIGHT - header_height;
+            let size = if WINDOW_WIDTH * height <= space * width {
+                (WINDOW_WIDTH, (WINDOW_WIDTH * height / width).max(1))
+            } else {
+                ((space * width / height).max(1), space)
+            };
+            ((WINDOW_WIDTH, WINDOW_HEIGHT), size)
         } else {
-            ((space * width / height).max(1), space)
+            let scale = (available.0 / width)
+                .min(available.1.saturating_sub(header_height) / height)
+                .clamp(1, 2);
+            let size = (width * scale, height * scale);
+            let w = if header.is_some() {
+                size.0.max(WINDOW_WIDTH)
+            } else {
+                size.0
+            };
+            ((w, size.1 + header_height), size)
         };
         Self {
-            pixels: vec![layout::rgb565(BG.to565()); WINDOW_WIDTH * WINDOW_HEIGHT],
+            pixels: vec![layout::rgb565(BG.to565()); window_size.0 * window_size.1],
             bar: Canvas::new(),
+            window_size,
             source: (width, height),
-            origin: ((WINDOW_WIDTH - w) / 2, header_height + (space - h) / 2),
-            size: (w, h),
+            origin: (
+                (window_size.0 - size.0) / 2,
+                (window_size.1 - size.1 + header_height) / 2,
+            ),
+            size,
             header_height,
         }
     }
 
     pub fn paint(
         &mut self,
-        header: &mut SessionStatus,
+        header: Option<&mut SessionStatus>,
         source: &[u32],
         connected: bool,
         access: Option<&str>,
         waiting: Option<&str>,
     ) {
-        header.paint(&mut self.bar, connected, access, waiting);
-        let header_pixels = self.header_height * WINDOW_WIDTH;
-        paint_menu_pixels(&mut self.pixels[..header_pixels], &self.bar);
+        let stride = self.window_size.0;
+        if let Some(header) = header {
+            header.paint(&mut self.bar, connected, access, waiting);
+            paint_menu_pixels(
+                &mut self.pixels[..self.header_height * stride],
+                stride,
+                &self.bar,
+            );
+        }
         let ((x, y), (w, h), (source_width, source_height)) = (self.origin, self.size, self.source);
         for row in 0..h {
-            let start = (y + row) * WINDOW_WIDTH + x;
+            let start = (y + row) * stride + x;
             let source_start = row * source_height / h * source_width;
             for column in 0..w {
                 self.pixels[start + column] = source[source_start + column * source_width / w];
@@ -703,9 +731,13 @@ pub fn dashboard(options: Options) -> Result<(), String> {
         "megaLink · CardputerZero",
         WINDOW_WIDTH,
         WINDOW_HEIGHT,
-        WindowOptions::default(),
+        WindowOptions {
+            scale_mode: ScaleMode::UpperLeft,
+            ..WindowOptions::default()
+        },
     )
     .map_err(|e| e.to_string())?;
+    let desktop = crate::x11::Desktop::open()?;
     while window.is_open() {
         window.set_title("megaLink · CardputerZero");
         window.set_target_fps(30);
@@ -773,7 +805,7 @@ pub fn dashboard(options: Options) -> Result<(), String> {
                 field,
                 job.is_some(),
             );
-            paint_menu_pixels(&mut pixels, &canvas);
+            paint_menu_pixels(&mut pixels, WINDOW_WIDTH, &canvas);
             window
                 .update_with_buffer(&pixels, WINDOW_WIDTH, WINDOW_HEIGHT)
                 .map_err(|e| e.to_string())?;
@@ -967,7 +999,8 @@ pub fn dashboard(options: Options) -> Result<(), String> {
             builds_ui,
             session.wifi.is_some(),
         );
-        page = match run(session, Some((&mut window, header))) {
+        let remote = !header.simulator;
+        page = match run(session, Some((&mut window, header, &desktop))) {
             Ok(SessionEnd::Rebuild) => {
                 rebuild = true;
                 Page::Home
@@ -976,6 +1009,9 @@ pub fn dashboard(options: Options) -> Result<(), String> {
             Err(error) => diagnostics(error, simulator.is_none()),
         };
         drop(simulator);
+        if remote && window.is_open() {
+            desktop.resize(&window, WINDOW_WIDTH, WINDOW_HEIGHT);
+        }
     }
     Ok(())
 }

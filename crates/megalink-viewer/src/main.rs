@@ -6,6 +6,8 @@ mod layout;
 mod status;
 #[cfg(target_os = "linux")]
 mod wake_advertisement;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use megalink_client::{Link, describe};
 use megalink_proto::{
@@ -337,7 +339,11 @@ enum SessionEnd {
 
 fn run(
     options: Options,
-    #[cfg(target_os = "linux")] mut embedded: Option<(&mut Window, dashboard::SessionStatus)>,
+    #[cfg(target_os = "linux")] embedded: Option<(
+        &mut Window,
+        dashboard::SessionStatus,
+        &x11::Desktop,
+    )>,
 ) -> Result<SessionEnd, String> {
     let simulator_layout = options.address.is_some() && options.photo.is_none();
     let layout = layout::Layout::open(options.photo.as_deref()).map_err(|e| e.to_string())?;
@@ -347,23 +353,46 @@ fn run(
     } else {
         "megaLink".into()
     };
-    let scale = if simulator_layout {
-        Scale::X2
-    } else {
-        Scale::X1
+    #[cfg(target_os = "linux")]
+    let (embedded_window, mut header, desktop) = match embedded {
+        Some((window, header, desktop)) => (Some(window), Some(header), Some(desktop)),
+        None => (None, None, None),
     };
     #[cfg(target_os = "linux")]
-    let (embedded_window, mut header) = embedded.take().unzip();
+    let owned_desktop;
+    #[cfg(target_os = "linux")]
+    let desktop = if let Some(desktop) = desktop {
+        desktop
+    } else {
+        owned_desktop = x11::Desktop::open()?;
+        &owned_desktop
+    };
+    #[cfg(target_os = "linux")]
+    let mut surface =
+        dashboard::SessionSurface::new(width, height, header.as_ref(), desktop.available());
     let mut standalone;
     #[cfg(target_os = "linux")]
     let window = if let Some(window) = embedded_window {
+        if header.as_ref().is_some_and(|header| !header.simulator) {
+            desktop.resize(window, surface.window_size.0, surface.window_size.1);
+        }
         window
     } else {
-        standalone = session_window(&title, width, height, scale)?;
+        standalone = session_window(
+            &title,
+            surface.window_size.0,
+            surface.window_size.1,
+            Scale::X1,
+        )?;
         &mut standalone
     };
     #[cfg(not(target_os = "linux"))]
     let window = {
+        let scale = if simulator_layout {
+            Scale::X2
+        } else {
+            Scale::X1
+        };
         standalone = session_window(&title, width, height, scale)?;
         &mut standalone
     };
@@ -384,10 +413,6 @@ fn run(
         }
     });
     let mut buffer = layout.background();
-    #[cfg(target_os = "linux")]
-    let mut surface = header
-        .as_ref()
-        .map(|header| dashboard::SessionSurface::new(width, height, header.height()));
     let mut revision = 0;
     let mut waiting = None;
     let mut view_only = false;
@@ -437,38 +462,33 @@ fn run(
                 }
             }
             #[cfg(target_os = "linux")]
-            if let Some((header, surface)) = header.as_mut().zip(surface.as_mut()) {
+            {
                 surface.paint(
-                    header,
+                    header.as_mut(),
                     &buffer,
                     revision != 0 && waiting.is_none(),
                     session_access.map(|access| access.label()),
                     waiting.map(FeedWait::label),
                 );
+                let (width, height) = surface.window_size;
                 window
-                    .update_with_buffer(
-                        &surface.pixels,
-                        dashboard::WINDOW_WIDTH,
-                        dashboard::WINDOW_HEIGHT,
-                    )
+                    .update_with_buffer(&surface.pixels, width, height)
                     .map_err(|e| e.to_string())?;
-                let click = window.get_mouse_down(MouseButton::Left) && !mouse_down;
-                let position = window.get_mouse_pos(MouseMode::Discard);
-                if window.is_key_pressed(PcKey::F11, minifb::KeyRepeat::No)
-                    || click && position.is_some_and(dashboard::SessionStatus::back_at)
-                {
-                    return Ok(SessionEnd::Closed);
+                if let Some(header) = &header {
+                    let click = window.get_mouse_down(MouseButton::Left) && !mouse_down;
+                    let position = window.get_mouse_pos(MouseMode::Discard);
+                    if window.is_key_pressed(PcKey::F11, minifb::KeyRepeat::No)
+                        || click && position.is_some_and(dashboard::SessionStatus::back_at)
+                    {
+                        return Ok(SessionEnd::Closed);
+                    }
+                    if header.simulator
+                        && (window.is_key_pressed(PcKey::F10, minifb::KeyRepeat::No)
+                            || click && position.is_some_and(dashboard::SessionStatus::restart_at))
+                    {
+                        return Ok(SessionEnd::Rebuild);
+                    }
                 }
-                if header.simulator
-                    && (window.is_key_pressed(PcKey::F10, minifb::KeyRepeat::No)
-                        || click && position.is_some_and(dashboard::SessionStatus::restart_at))
-                {
-                    return Ok(SessionEnd::Rebuild);
-                }
-            } else {
-                window
-                    .update_with_buffer(&buffer, width, height)
-                    .map_err(|e| e.to_string())?;
             }
             #[cfg(not(target_os = "linux"))]
             window
@@ -521,10 +541,7 @@ fn run(
             if mouse && !mouse_down {
                 let position = window.get_mouse_pos(MouseMode::Discard);
                 #[cfg(target_os = "linux")]
-                let position = position.and_then(|(x, y)| match &surface {
-                    Some(surface) => surface.content_position(x, y),
-                    None => Some((x, y)),
-                });
+                let position = position.and_then(|(x, y)| surface.content_position(x, y));
                 mouse_key = position
                     .and_then(|(x, y)| layout.click(x as usize, y as usize))
                     .and_then(|key| mods.apply(&key));
@@ -576,6 +593,8 @@ fn session_window(
         height,
         WindowOptions {
             scale,
+            #[cfg(target_os = "linux")]
+            scale_mode: minifb::ScaleMode::UpperLeft,
             ..WindowOptions::default()
         },
     )
