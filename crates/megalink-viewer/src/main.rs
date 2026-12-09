@@ -9,7 +9,7 @@ mod wake_advertisement;
 #[cfg(target_os = "linux")]
 mod x11;
 
-use megalink_client::{Link, describe};
+use megalink_client::{Link, WifiOpenError, describe};
 use megalink_proto::{
     Body, Decoder, FailureCode, FramePull, Key, KeyAction, SessionAccess, StatePull, Wake,
 };
@@ -130,20 +130,29 @@ fn wait_for_feed(latest: &Mutex<Latest>, reason: FeedWait) -> Result<(), String>
     Ok(())
 }
 
-fn reconnect_wifi(address: &str, stop: &AtomicBool) -> Option<Link> {
+fn connect_wifi(
+    address: &str,
+    latest: &Mutex<Latest>,
+    stop: &AtomicBool,
+) -> Result<Option<Link>, String> {
+    wait_for_feed(latest, FeedWait::Wifi)?;
     while !stop.load(Ordering::Relaxed) {
         let address = address.to_owned();
         let (sender, receiver) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
-            let _ = sender.send(Link::open_wifi(&address, "megalink-viewer"));
+            let _ = sender.send(Link::open_wifi_checked(&address, "megalink-viewer"));
         });
         while !stop.load(Ordering::Relaxed) {
             match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok(Ok(link)) => return Some(link),
-                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Ok(Ok(link)) => return Ok(Some(link)),
+                Ok(Err(WifiOpenError::Other(error))) => return Err(error),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("Wi-Fi connection worker stopped".into());
+                }
+                Ok(Err(WifiOpenError::Unreachable(_))) => {
                     for _ in 0..20 {
                         if stop.load(Ordering::Relaxed) {
-                            return None;
+                            return Ok(None);
                         }
                         std::thread::sleep(Duration::from_millis(100));
                     }
@@ -153,7 +162,7 @@ fn reconnect_wifi(address: &str, stop: &AtomicBool) -> Option<Link> {
             }
         }
     }
-    None
+    Ok(None)
 }
 
 fn session(
@@ -163,7 +172,9 @@ fn session(
     stop: &AtomicBool,
 ) -> Result<(), String> {
     if let Some(address) = options.wifi {
-        let mut link = Link::open_wifi(&address, "megalink-viewer")?;
+        let Some(mut link) = connect_wifi(&address, latest, stop)? else {
+            return Ok(());
+        };
         loop {
             let result = read_frames(link, &commands, latest, stop, true);
             let sleeping = latest
@@ -174,8 +185,7 @@ fn session(
             if result.is_ok() || !sleeping || stop.load(Ordering::Relaxed) {
                 return result;
             }
-            wait_for_feed(latest, FeedWait::Wifi)?;
-            let Some(next) = reconnect_wifi(&address, stop) else {
+            let Some(next) = connect_wifi(&address, latest, stop)? else {
                 return Ok(());
             };
             for _ in commands.try_iter().take(128) {}

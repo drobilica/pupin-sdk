@@ -60,23 +60,39 @@ impl Write for Transport {
     }
 }
 
-fn wifi_socket(address: &str) -> Result<TcpStream, String> {
+#[derive(Debug)]
+pub enum WifiOpenError {
+    Unreachable(String),
+    Other(String),
+}
+
+impl std::fmt::Display for WifiOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreachable(message) | Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for WifiOpenError {}
+
+fn wifi_socket(address: &str) -> Result<TcpStream, WifiOpenError> {
     let addresses: Vec<_> = address
         .to_socket_addrs()
-        .map_err(|e| format!("{address}: {e}"))?
+        .map_err(|error| WifiOpenError::Other(format!("{address}: {error}")))?
         .take(4)
         .collect();
     let mut last = None;
     for socket in addresses {
         match TcpStream::connect_timeout(&socket, Duration::from_secs(3)) {
             Ok(socket) => return Ok(socket),
-            Err(err) => last = Some(err),
+            Err(error) => last = Some(error),
         }
     }
-    Err(format!(
-        "{address}: {}",
-        last.map_or_else(|| "no address".into(), |err| err.to_string())
-    ))
+    Err(match last {
+        Some(error) => WifiOpenError::Unreachable(format!("{address}: {error}")),
+        None => WifiOpenError::Other(format!("{address}: no address")),
+    })
 }
 
 pub fn pair_wifi(address: &str, code: &str, name: &str) -> Result<(), String> {
@@ -86,9 +102,13 @@ pub fn pair_wifi(address: &str, code: &str, name: &str) -> Result<(), String> {
 
 pub fn pair_wifi_in(store: &Store, address: &str, code: &str, name: &str) -> Result<(), String> {
     let identity = store.identity().map_err(|e| e.to_string())?;
-    megalink_secure::pair_client(wifi_socket(address)?, &identity, code, name, |pin| {
-        store.save_pin(address, &pin)
-    })
+    megalink_secure::pair_client(
+        wifi_socket(address).map_err(|e| e.to_string())?,
+        &identity,
+        code,
+        name,
+        |pin| store.save_pin(address, &pin),
+    )
     .map_err(|e| e.to_string())
 }
 
@@ -164,19 +184,36 @@ impl Link {
     }
 
     pub fn open_wifi(address: &str, client: &str) -> Result<Self, String> {
-        let store = Store::client().map_err(|e| e.to_string())?;
-        Self::open_wifi_in(&store, address, client)
+        Self::open_wifi_checked(address, client).map_err(|error| error.to_string())
     }
 
     pub fn open_wifi_in(store: &Store, address: &str, client: &str) -> Result<Self, String> {
+        Self::open_paired_wifi(store, address, client).map_err(|error| error.to_string())
+    }
+
+    pub fn open_wifi_checked(address: &str, client: &str) -> Result<Self, WifiOpenError> {
+        let store = Store::client().map_err(|error| WifiOpenError::Other(error.to_string()))?;
+        Self::open_paired_wifi(&store, address, client)
+    }
+
+    fn open_paired_wifi(store: &Store, address: &str, client: &str) -> Result<Self, WifiOpenError> {
         let peer = store
             .pin(address)
-            .map_err(|e| e.to_string())?
-            .ok_or("pair this address first with megalink --pair")?;
-        let identity = store.identity().map_err(|e| e.to_string())?;
+            .map_err(|error| WifiOpenError::Other(error.to_string()))?
+            .ok_or_else(|| {
+                WifiOpenError::Other("pair this address first with megalink --pair".into())
+            })?;
+        let identity = store
+            .identity()
+            .map_err(|error| WifiOpenError::Other(error.to_string()))?;
         let stream = megalink_secure::connect_client(wifi_socket(address)?, &identity, &peer)
-            .map_err(|e| e.to_string())?;
-        Self::hello(Transport::Wifi(Box::new(stream)), None, client)
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                    WifiOpenError::Unreachable(error.to_string())
+                }
+                _ => WifiOpenError::Other(error.to_string()),
+            })?;
+        Self::hello(Transport::Wifi(Box::new(stream)), None, client).map_err(WifiOpenError::Other)
     }
 
     fn hello(
