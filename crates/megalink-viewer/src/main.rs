@@ -35,6 +35,7 @@ struct Options {
     address: Option<String>,
     wifi: Option<String>,
     photo: Option<PathBuf>,
+    style: layout::Style,
     #[cfg(target_os = "linux")]
     ui_checkout: Option<PathBuf>,
 }
@@ -46,6 +47,7 @@ impl Options {
             address: None,
             wifi: None,
             photo: None,
+            style: layout::Style::Compact,
             #[cfg(target_os = "linux")]
             ui_checkout: None,
         };
@@ -60,6 +62,17 @@ impl Options {
                 #[cfg(target_os = "linux")]
                 "--ui-checkout" => options.ui_checkout = Some(args.next().ok_or(USAGE)?.into()),
                 "--bare" => bare = true,
+                "--layout" => {
+                    bare = true;
+                    options.style = match args.next().as_deref() {
+                        Some("compact") => layout::Style::Compact,
+                        Some("handheld") => layout::Style::Handheld,
+                        Some("bench" | "rail") => layout::Style::Rail,
+                        Some("split") => layout::Style::Split,
+                        Some("wide") => layout::Style::Wide,
+                        _ => return Err(USAGE.into()),
+                    };
+                }
                 "-h" | "--help" => return Ok(None),
                 _ => return Err(USAGE.into()),
             }
@@ -399,10 +412,11 @@ fn run(
     )>,
 ) -> Result<SessionEnd, String> {
     let simulator_layout = options.address.is_some() && options.photo.is_none();
-    let layout = layout::Layout::open(options.photo.as_deref()).map_err(|e| e.to_string())?;
+    let layout = layout::Layout::open(options.photo.as_deref(), simulator_layout, options.style)
+        .map_err(|e| e.to_string())?;
     let (width, height) = layout.size();
-    let mut title: String = if simulator_layout {
-        "megaLink · Simulator".into()
+    let mut title = if simulator_layout {
+        format!("megaLink · {}", options.style.name())
     } else {
         "megaLink".into()
     };
@@ -476,6 +490,12 @@ fn run(
     let mut mods = keyboard::Modifiers::default();
     let mut mouse_down = window.get_mouse_down(MouseButton::Left);
     let mut mouse_key: Option<String> = None;
+    let mut indicators = layout::Indicators {
+        usb: true,
+        charging: 1,
+        ..layout::Indicators::default()
+    };
+    let mut system_pulse_until = Instant::now();
     let result = (|| {
         while window.is_open() {
             {
@@ -514,6 +534,13 @@ fn run(
                     return Ok(SessionEnd::Closed);
                 }
             }
+            indicators.system = Instant::now() < system_pulse_until;
+            indicators.sym = mods.layer() == Some("Sym");
+            indicators.shift = mods.layer() == Some("Shift")
+                || down.contains(&PcKey::LeftShift)
+                || down.contains(&PcKey::RightShift);
+            indicators.function = mods.layer() == Some("Fn");
+            layout.paint_indicators(&mut buffer, &indicators);
             #[cfg(target_os = "linux")]
             {
                 surface.paint(
@@ -595,9 +622,22 @@ fn run(
                 let position = window.get_mouse_pos(MouseMode::Discard);
                 #[cfg(target_os = "linux")]
                 let position = position.and_then(|(x, y)| surface.content_position(x, y));
-                mouse_key = position
-                    .and_then(|(x, y)| layout.click(x as usize, y as usize))
-                    .and_then(|key| mods.apply(&key));
+                if let Some(lamp) =
+                    position.and_then(|(x, y)| layout.lamp_at(x as usize, y as usize))
+                {
+                    match lamp {
+                        layout::Lamp::Usb => indicators.usb = !indicators.usb,
+                        layout::Lamp::System => {
+                            system_pulse_until = Instant::now() + Duration::from_millis(450)
+                        }
+                        layout::Lamp::Charge => indicators.charging = (indicators.charging + 1) % 3,
+                    }
+                    mouse_key = None;
+                } else {
+                    mouse_key = position
+                        .and_then(|(x, y)| layout.click(x as usize, y as usize))
+                        .and_then(|key| mods.apply(&key));
+                }
                 window.set_title(&mods.layer().map_or_else(
                     || session_title(&title, waiting),
                     |layer| format!("{} · {layer}", session_title(&title, waiting)),

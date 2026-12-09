@@ -5,7 +5,7 @@ umask 022
 sdk=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 ui=$(realpath -- "${1:-$sdk/../pupinUI}")
 output=$(realpath -m -- "${2:-$sdk/dist}")
-ui_commit=34e25d16fb5bd800ba0219bcf1bd6bc16872d0b4
+ui_commit=$(< "$sdk/packaging/pupinui-revision")
 target=x86_64-unknown-linux-gnu
 [[ $(dpkg --print-architecture) == amd64 ]] || { echo 'Build the desktop package on amd64 Linux.' >&2; exit 1; }
 timeout 30 git -C "$ui" cat-file -e "$ui_commit^{commit}" || { echo "The pupinUI checkout needs commit $ui_commit." >&2; exit 1; }
@@ -56,7 +56,7 @@ dependencies=$(cd "$work" && dpkg-shlibdeps -O "$root"/usr/bin/* "$root/usr/lib/
 dependencies=${dependencies#shlibs:Depends=}
 cat > "$root/DEBIAN/control" <<CTL
 Package: pupin-desktop
-Version: $version-${PUPIN_DESKTOP_REV:-6}
+Version: $version-${PUPIN_DESKTOP_REV:-1}
 Architecture: amd64
 Maintainer: drobilica <drobilica@users.noreply.github.com>
 Installed-Size: $size
@@ -68,6 +68,6 @@ Description: Pupin Desktop for CardputerZero
  Runs the native simulator and connects to a physical CardputerZero.
 CTL
 mkdir -p "$output"
-package=$output/pupin-desktop_${version}-${PUPIN_DESKTOP_REV:-6}_amd64.deb
+package=$output/pupin-desktop_${version}-${PUPIN_DESKTOP_REV:-1}_amd64.deb
 dpkg-deb --root-owner-group -b "$root" "$package" >/dev/null
 printf '%s\n' "$package"
