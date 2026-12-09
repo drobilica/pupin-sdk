@@ -182,7 +182,7 @@ fn setup(host: &mut Host, dir: &Path) -> io::Result<()> {
                 .timed(ir_done),
         ),
         Box::new(
-            Fixture::new(nfc::NAME, nfc::State::default(), nfc::needs_control, tags)
+            Fixture::new(nfc::NAME, NfcFixture::default(), nfc::needs_control, tags)
                 .timed(nfc_done),
         ),
         Box::new(
@@ -509,23 +509,51 @@ fn ir_done(state: &mut ir::State) -> Vec<Vec<u8>> {
     ]
 }
 
-fn tags(state: &mut nfc::State, call: &[u8]) -> Result<Outcome, Refusal> {
+#[derive(Default)]
+struct NfcFixture {
+    state: nfc::State,
+    scan: nfc::Technology,
+    saved: std::collections::BTreeMap<String, nfc::Tag>,
+}
+
+fn tags(fixture: &mut NfcFixture, call: &[u8]) -> Result<Outcome, Refusal> {
     use nfc::Op;
+    let state = &mut fixture.state;
     let before = state.clone();
     let mut answer = None;
     match nfc::decode(call) {
         Some(Op::Get(_)) => {}
-        Some(Op::Show(r)) if r.name.is_empty() || r.name == "Sample tag" => {
+        Some(Op::Show(r)) => {
             let tag = if r.name.is_empty() {
                 state
                     .tag
                     .clone()
                     .ok_or_else(|| Refusal::new(FailureCode::NotFound, "no tag read"))?
-            } else {
+            } else if r.name == "Sample tag" {
                 sample_tag()
+            } else {
+                fixture.saved.get(&r.name).cloned()
+                    .ok_or_else(|| Refusal::new(FailureCode::NotFound, "no saved tag"))?
             };
+            let identification = match tag.kind.as_str() {
+                "NFC-B" => Some(nfc::Identification {
+                    application_data: vec![0x01, 0x02, 0x03, 0x04],
+                    protocol_info: vec![0x00, 0x71, 0x81],
+                    ..nfc::Identification::default()
+                }),
+                "NFC-F" => Some(nfc::Identification { pmm: vec![0x01, 0x21, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77], ..nfc::Identification::default() }),
+                "NFC-V" => Some(nfc::Identification { dsfid: Some(0), ..nfc::Identification::default() }),
+                _ => None,
+            };
+            if identification.is_some() {
+                let details = nfc::TagDetails { tag: Some(tag), identification, ..nfc::TagDetails::default() };
+                return Ok(Outcome::reply(nfc::details_reply(state.clone(), None, details)));
+            }
             let details = nfc::TagDetails {
                 tag: Some(tag),
+                can_save: r.name.is_empty(),
+                saved_as: fixture.saved.iter().find(|(_, saved)| state.tag.as_ref() == Some(*saved))
+                    .filter(|_| r.name.is_empty()).map_or_else(String::new, |(name, _)| name.clone()),
                 memory_unit: "Pages".into(),
                 originality: nfc::Originality::Verified as i32,
                 memory: vec![nfc::MemoryRow {
@@ -547,11 +575,30 @@ fn tags(state: &mut nfc::State, call: &[u8]) -> Result<Outcome, Refusal> {
             )));
         }
 
-        Some(Op::List(_)) => answer = names("Sample tag"),
+        Some(Op::List(_)) => answer = Some(Answer::Names(Names {
+            names: std::iter::once("Sample tag".into()).chain(fixture.saved.keys().cloned()).collect(),
+        })),
         Some(Op::Figures(_)) => {
             return Ok(Outcome::reply(nfc::figure_reply(state.clone(), Vec::new())));
         }
-        Some(Op::Read(_)) => state.job = nfc::Job::Reading as i32,
+        Some(Op::Read(read)) => {
+            fixture.scan = read.technology();
+            state.tag = None;
+            state.job = nfc::Job::Reading as i32;
+        }
+        Some(Op::Save(save)) => {
+            let tag = state.tag.as_ref().filter(|tag| tag.kind == "NTAG215")
+                .ok_or_else(|| Refusal::bad_request("no NFC-A capture"))?;
+            let stem = if save.name.is_empty() { "Scan" } else { &save.name };
+            let mut name = stem.to_string();
+            let mut suffix = 2;
+            while name == "Sample tag" || fixture.saved.contains_key(&name) {
+                name = format!("{stem}-{suffix}");
+                suffix += 1;
+            }
+            fixture.saved.insert(name.clone(), tag.clone());
+            answer = Some(Answer::Saved(name));
+        }
         Some(Op::Stop(_)) => state.job = nfc::Job::None as i32,
         _ => return Err(unsupported()),
     }
@@ -572,19 +619,34 @@ fn sample_tag() -> nfc::Tag {
     }
 }
 
-fn nfc_done(state: &mut nfc::State) -> Vec<Vec<u8>> {
+fn nfc_done(fixture: &mut NfcFixture) -> Vec<Vec<u8>> {
+    use nfc::Technology;
+    let state = &mut fixture.state;
     if state.job() != nfc::Job::Reading {
         return Vec::new();
     }
     state.job = nfc::Job::None as i32;
-    state.tag = Some(sample_tag());
+    let (technology, tag) = match std::env::var("MEGALINK_SIM_NFC").as_deref() {
+        Ok("b") => (Technology::B, identified_tag("NFC-B", "10 20 30 40")),
+        Ok("f") => (Technology::F, identified_tag("NFC-F", "01 02 03 04 05 06 07 08")),
+        Ok("v") => (Technology::V, identified_tag("NFC-V", "E0 04 01 00 12 34 56 78")),
+        _ => (Technology::A, sample_tag()),
+    };
+    let found = matches!(fixture.scan, Technology::Auto) || fixture.scan == technology;
+    state.tag = found.then_some(tag);
+    state.problem = if found { String::new() } else { "no tag".into() };
     vec![
         nfc::event(nfc::Happened::State(state.clone())),
         nfc::event(nfc::Happened::Done(nfc::Done {
             job: nfc::Job::Reading as i32,
+            error: state.problem.clone(),
             ..nfc::Done::default()
         })),
     ]
+}
+
+fn identified_tag(kind: &str, uid: &str) -> nfc::Tag {
+    nfc::Tag { kind: kind.into(), uid: uid.into(), ..nfc::Tag::default() }
 }
 
 fn subghz(state: &mut sub::State, call: &[u8]) -> Result<Outcome, Refusal> {

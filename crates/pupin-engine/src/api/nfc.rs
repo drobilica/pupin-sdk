@@ -62,6 +62,7 @@ pub enum Technology {
     B = 1,
     F = 2,
     V = 3,
+    Auto = 4,
 }
 
 /// Waits for one tag, at most `secs` (0: [`READ_SECS`], at most [`READ_MAX_SECS`]).
@@ -307,6 +308,21 @@ pub struct TagDetails {
     pub records: Vec<NdefRecord>,
     #[prost(enumeration = "Originality", tag = "8")]
     pub originality: i32,
+    #[prost(message, optional, tag = "9")]
+    pub identification: Option<Identification>,
+}
+
+/// Additional fields returned by NFC-B, NFC-F and NFC-V discovery.
+#[derive(Clone, PartialEq, Message)]
+pub struct Identification {
+    #[prost(bytes = "vec", tag = "1")]
+    pub application_data: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub protocol_info: Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub pmm: Vec<u8>,
+    #[prost(uint32, optional, tag = "4")]
+    pub dsfid: Option<u32>,
 }
 
 /// Result of checking a Type 2 tag's NXP originality signature.
@@ -461,6 +477,7 @@ fn secs(word: &str, max: u32) -> Result<u32, String> {
 
 fn technology(word: &str) -> Option<Technology> {
     Some(match word {
+        "auto" => Technology::Auto,
         "a" => Technology::A,
         "b" => Technology::B,
         "f" => Technology::F,
@@ -495,7 +512,7 @@ impl super::TextApi for Text {
                 Some(t) => read(0, t),
                 None => read(secs(s, TEXT_READ_MAX_SECS)?, Technology::A),
             },
-            ["read", s, t] => read(secs(s, TEXT_READ_MAX_SECS)?, technology(t).ok_or_else(|| format!("not a, b, f or v: {t}"))?),
+            ["read", s, t] => read(secs(s, TEXT_READ_MAX_SECS)?, technology(t).ok_or_else(|| format!("not auto, a, b, f or v: {t}"))?),
             ["read-amiibo" ] => Op::Read(Read { amiibo: true, ..Read::default() }),
             ["read-amiibo", s] => Op::Read(Read { amiibo: true, secs: secs(s, TEXT_READ_MAX_SECS)?, ..Read::default() }),
             ["figures"] => Op::Figures(Figures::default()),
@@ -597,7 +614,7 @@ impl super::TextApi for Text {
     }
 
     fn usage(&self) -> &'static str {
-        "get | read [SECS] [a|b|f|v] | read-sectors [SECS] [KEY] | write url|text|wifi|saved VALUE [SECS] (Wi-Fi password on stdin) | save [NAME] | emulate NAME [SECS] | emulate-uid UID [SECS] | read-amiibo [SECS] | figures [SERIES] | emulate-figure NAME saved|blank|rotate [SECS] | new-id NAME | restore NAME | stop | list [tags] | show [NAME] | delete NAME | rename NAME TO | put NAME [replace] < FILE"
+        "get | read [SECS] [auto|a|b|f|v] | read-sectors [SECS] [KEY] | write url|text|wifi|saved VALUE [SECS] (Wi-Fi password on stdin) | save [NAME] | emulate NAME [SECS] | emulate-uid UID [SECS] | read-amiibo [SECS] | figures [SERIES] | emulate-figure NAME saved|blank|rotate [SECS] | new-id NAME | restore NAME | stop | list [tags] | show [NAME] | delete NAME | rename NAME TO | put NAME [replace] < FILE"
     }
 }
 

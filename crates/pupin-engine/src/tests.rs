@@ -555,6 +555,7 @@ fn the_nfc_text_form_round_trips_and_waits_for_reads_only() {
     }
     assert!(matches!(nfc::decode(&api.parse("read 10 f").unwrap()), Some(Op::Read(r)) if r.secs == 10 && r.technology() == Technology::F));
     assert!(matches!(nfc::decode(&api.parse("read v").unwrap()), Some(Op::Read(r)) if r.secs == 0 && r.technology() == Technology::V));
+    assert!(matches!(nfc::decode(&api.parse("read 5 auto").unwrap()), Some(Op::Read(r)) if r.secs == 5 && r.technology() == Technology::Auto));
     assert!(matches!(nfc::decode(&api.parse("save").unwrap()), Some(Op::Save(s)) if s.name.is_empty()));
     assert!(matches!(nfc::decode(&api.parse(r#"emulate "Office card""#).unwrap()), Some(Op::Emulate(e)) if e.name == "Office card" && e.secs == 0));
     assert!(api.parse("read 51").is_err() && api.parse("read 10 x").is_err() && api.parse("emulate card 601").is_err() && api.parse("save a b").is_err());
