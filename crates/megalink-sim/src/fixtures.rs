@@ -513,6 +513,7 @@ fn ir_done(state: &mut ir::State) -> Vec<Vec<u8>> {
 struct NfcFixture {
     state: nfc::State,
     scan: nfc::Technology,
+    watch_removal: bool,
     saved: std::collections::BTreeMap<String, nfc::Tag>,
 }
 
@@ -583,6 +584,7 @@ fn tags(fixture: &mut NfcFixture, call: &[u8]) -> Result<Outcome, Refusal> {
         }
         Some(Op::Read(read)) => {
             fixture.scan = read.technology();
+            fixture.watch_removal = read.watch_removal;
             state.tag = None;
             state.job = nfc::Job::Reading as i32;
         }
@@ -598,6 +600,14 @@ fn tags(fixture: &mut NfcFixture, call: &[u8]) -> Result<Outcome, Refusal> {
             }
             fixture.saved.insert(name.clone(), tag.clone());
             answer = Some(Answer::Saved(name));
+        }
+        Some(Op::Rename(rename)) => {
+            if rename.to == "Sample tag" || fixture.saved.contains_key(&rename.to) {
+                return Err(Refusal::bad_request("a tag with that name already exists"));
+            }
+            let tag = fixture.saved.remove(&rename.name)
+                .ok_or_else(|| Refusal::new(FailureCode::NotFound, "no saved tag"))?;
+            fixture.saved.insert(rename.to, tag);
         }
         Some(Op::Stop(_)) => state.job = nfc::Job::None as i32,
         _ => return Err(unsupported()),
@@ -625,7 +635,9 @@ fn nfc_done(fixture: &mut NfcFixture) -> Vec<Vec<u8>> {
     if state.job() != nfc::Job::Reading {
         return Vec::new();
     }
-    state.job = nfc::Job::None as i32;
+    if !fixture.watch_removal {
+        state.job = nfc::Job::None as i32;
+    }
     let (technology, tag) = match std::env::var("MEGALINK_SIM_NFC").as_deref() {
         Ok("b") => (Technology::B, identified_tag("NFC-B", "10 20 30 40")),
         Ok("f") => (Technology::F, identified_tag("NFC-F", "01 02 03 04 05 06 07 08")),
@@ -635,14 +647,15 @@ fn nfc_done(fixture: &mut NfcFixture) -> Vec<Vec<u8>> {
     let found = matches!(fixture.scan, Technology::Auto) || fixture.scan == technology;
     state.tag = found.then_some(tag);
     state.problem = if found { String::new() } else { "no tag".into() };
-    vec![
-        nfc::event(nfc::Happened::State(state.clone())),
-        nfc::event(nfc::Happened::Done(nfc::Done {
+    let mut events = vec![nfc::event(nfc::Happened::State(state.clone()))];
+    if !fixture.watch_removal {
+        events.push(nfc::event(nfc::Happened::Done(nfc::Done {
             job: nfc::Job::Reading as i32,
             error: state.problem.clone(),
             ..nfc::Done::default()
-        })),
-    ]
+        })));
+    }
+    events
 }
 
 fn identified_tag(kind: &str, uid: &str) -> nfc::Tag {

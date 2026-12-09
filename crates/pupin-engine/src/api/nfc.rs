@@ -74,6 +74,9 @@ pub struct Read {
     pub technology: i32,
     #[prost(bool, tag = "3")]
     pub amiibo: bool,
+    /// Requires Auto and zero secs. Scans until a tag is found, then finishes on removal.
+    #[prost(bool, tag = "4")]
+    pub watch_removal: bool,
 }
 
 /// Saves the last tag read; an empty name lets the engine name it after the tag.
@@ -153,7 +156,11 @@ pub struct Sectors {
 
 /// Ends a read, write or emulation.
 #[derive(Clone, PartialEq, Message)]
-pub struct Stop {}
+pub struct Stop {
+    /// Cancel a sector read and return to its removal watch, if there was one.
+    #[prost(bool, tag = "1")]
+    pub resume_read: bool,
+}
 
 #[derive(Clone, PartialEq, Message)]
 pub struct List {
@@ -504,7 +511,7 @@ impl super::TextApi for Text {
     fn parse(&self, text: &str) -> Result<Vec<u8>, String> {
         let w = super::words(text)?;
         let w: Vec<&str> = w.iter().map(String::as_str).collect();
-        let read = |secs, tech: Technology| Op::Read(Read { secs, technology: tech as i32, amiibo: false });
+        let read = |secs, tech: Technology| Op::Read(Read { secs, technology: tech as i32, ..Read::default() });
         let op = match w.as_slice() {
             ["get"] => Op::Get(Get {}),
             ["read"] => read(0, Technology::A),
@@ -552,7 +559,7 @@ impl super::TextApi for Text {
                 let secs = w.get(2).map(|s| secs(s, EMULATE_MAX_SECS)).transpose()?.unwrap_or(0);
                 Op::Emulate(Emulate { secs, uid, ..Emulate::default() })
             }
-            ["stop"] => Op::Stop(Stop {}),
+            ["stop"] => Op::Stop(Stop::default()),
             ["list"] => Op::List(List::default()),
             ["list", "tags"] => Op::List(List { tags_only: true }),
             ["show"] => Op::Show(Show { name: String::new(), details_only: true }),
