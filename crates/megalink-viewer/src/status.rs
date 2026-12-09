@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum State {
@@ -31,6 +32,7 @@ pub struct Status {
     pub usb: State,
     pub usb_serial: Option<String>,
     pub bluetooth_paired: bool,
+    wake_advertisement: Option<Instant>,
 }
 
 fn output(program: &str, args: &[&str]) -> Option<String> {
@@ -45,7 +47,7 @@ fn output(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn usb(serial: Option<&str>) -> (State, Option<String>) {
+pub fn usb(serial: Option<&str>) -> (State, Option<String>) {
     let Some(devices) = output("adb", &["devices", "-l"]) else {
         return (State::Unknown, None);
     };
@@ -72,9 +74,9 @@ fn usb_devices(devices: &str, serial: Option<&str>) -> (State, Option<String>) {
     }
 }
 
-fn bluetooth(mac: Option<&str>) -> (State, State, bool) {
+fn bluetooth(mac: Option<&str>) -> (State, State, Option<String>) {
     let Some(paired) = output("bluetoothctl", &["devices", "Paired"]) else {
-        return (State::Unknown, State::Unknown, false);
+        return (State::Unknown, State::Unknown, None);
     };
     let mut candidates = paired.lines().filter_map(|line| {
         let (address, name) = line.strip_prefix("Device ")?.split_once(' ')?;
@@ -86,12 +88,12 @@ fn bluetooth(mac: Option<&str>) -> (State, State, bool) {
     let address = match (candidates.next(), candidates.next(), mac) {
         (_, _, Some(address)) => address,
         (Some(address), None, None) => address,
-        _ => return (State::Unknown, State::Unknown, false),
+        _ => return (State::Unknown, State::Unknown, None),
     };
     let Some(info) = output("bluetoothctl", &["info", address]) else {
-        return (State::Unknown, State::Unknown, false);
+        return (State::Unknown, State::Unknown, None);
     };
-    let paired = info.contains("Paired: yes");
+    let paired = info.contains("Paired: yes").then(|| address.to_owned());
     if !info.contains("Connected: yes") {
         return (State::Disconnected, State::Disconnected, paired);
     }
@@ -149,15 +151,24 @@ fn wifi(address: Option<&str>) -> State {
 impl Status {
     pub fn read(serial: Option<&str>, wifi_address: Option<&str>, mac: Option<&str>) -> Self {
         let (usb, usb_serial) = usb(serial);
-        let (bt, ble, bluetooth_paired) = bluetooth(mac);
+        let (bt, ble, bonded_mac) = bluetooth(mac);
+        let wake_advertisement = bonded_mac
+            .as_deref()
+            .and_then(crate::wake_advertisement::observe);
         Self {
             bt,
             ble,
             wifi: wifi(wifi_address),
             usb,
             usb_serial,
-            bluetooth_paired,
+            bluetooth_paired: bonded_mac.is_some(),
+            wake_advertisement,
         }
+    }
+
+    pub fn wake_advertised(&self) -> bool {
+        self.wake_advertisement
+            .is_some_and(|seen| seen.elapsed() < Duration::from_secs(12))
     }
 
     pub fn entries(&self) -> [(&'static str, State); 4] {
@@ -173,6 +184,19 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_advertisement_expires_independently_of_the_ble_connection() {
+        let mut status = Status {
+            ble: State::Connected,
+            wake_advertisement: Some(Instant::now()),
+            ..Status::default()
+        };
+        assert!(status.wake_advertised());
+        status.wake_advertisement = Some(Instant::now() - Duration::from_secs(13));
+        assert!(!status.wake_advertised());
+        assert_eq!(status.ble, State::Connected);
+    }
 
     #[test]
     fn only_physical_adb_for_the_selected_cardputer_counts_as_usb() {

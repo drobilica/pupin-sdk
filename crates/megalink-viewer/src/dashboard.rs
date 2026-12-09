@@ -105,24 +105,32 @@ pub fn print_status(args: impl Iterator<Item = String>) -> Result<(), String> {
         };
         println!("{name}: {}{suffix}", state.label());
     }
-    if let Some(serial) = status.usb_serial {
+    if let Some(serial) = &status.usb_serial {
         println!("USB serial: {serial}");
     }
     if status.bluetooth_paired {
         println!("Bluetooth peer paired");
     }
+    println!(
+        "BLE wake: {}",
+        if status.wake_advertised() {
+            "Advertised"
+        } else {
+            "Unknown"
+        }
+    );
     Ok(())
 }
 
 struct Simulator(Child);
-type Launch = Result<(Options, Option<Simulator>), String>;
+type Launch = Result<(Options, Option<Simulator>, bool), String>;
 
 impl Simulator {
-    fn start(checkout: &Path, cancel: &AtomicBool) -> Result<(Self, String), String> {
+    fn start(source: &SimulatorSource, cancel: &AtomicBool) -> Result<(Self, String), String> {
         let mut sim = Self(
             Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
-                .args(["--simulator-child", "--build-ui"])
-                .arg(checkout)
+                .args(["--simulator-child", source.flag()])
+                .arg(source.path())
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -215,7 +223,7 @@ struct TextInput(Rc<RefCell<String>>);
 
 impl InputCallback for TextInput {
     fn add_char(&mut self, code: u32) {
-        if let Some(ch) = char::from_u32(code).filter(|ch| ch.is_ascii_graphic()) {
+        if let Some(ch) = char::from_u32(code).filter(|ch| !ch.is_control()) {
             self.0.borrow_mut().push(ch);
         }
     }
@@ -233,6 +241,7 @@ enum Action {
 enum Page {
     Home,
     Connect,
+    Checkout(String),
     Diagnostics {
         lines: Vec<String>,
         offset: usize,
@@ -305,6 +314,7 @@ fn draw_status(canvas: &mut Canvas, status: &Status) {
 pub struct SessionStatus {
     device: Device,
     pub simulator: bool,
+    pub builds_ui: bool,
     pub wifi: bool,
     last: Status,
     tick: Instant,
@@ -313,10 +323,11 @@ pub struct SessionStatus {
 }
 
 impl SessionStatus {
-    fn new(device: Device, simulator: bool, wifi: bool) -> Self {
+    fn new(device: Device, simulator: bool, builds_ui: bool, wifi: bool) -> Self {
         Self {
             device,
             simulator,
+            builds_ui,
             wifi,
             last: Status::default(),
             tick: Instant::now(),
@@ -336,7 +347,12 @@ impl SessionStatus {
         bar.clear(BG);
         if self.simulator {
             text(&mut bar, 10, 4, "Local simulator", GREEN);
-            text(&mut bar, 10, 20, "F10 Rebuild / F11 Dashboard", MUTED);
+            let action = if self.builds_ui {
+                "Rebuild & restart"
+            } else {
+                "Restart"
+            };
+            text(&mut bar, 10, 20, &format!("F10 {action} / F11 Back"), MUTED);
         } else {
             if connected && !self.saved {
                 self.saved = true;
@@ -356,7 +372,7 @@ impl SessionStatus {
             } else if Instant::now() >= self.tick {
                 let device = self.device.clone();
                 self.pending = Some(worker(move || device.status()));
-                self.tick = Instant::now() + Duration::from_secs(3);
+                self.tick = Instant::now() + Duration::from_secs(7);
             }
             if connected {
                 if self.wifi {
@@ -372,6 +388,18 @@ impl SessionStatus {
             } else {
                 format!("Connecting via {active}")
             };
+            let wake_seen = self.last.wake_advertised();
+            text(
+                &mut bar,
+                10,
+                36,
+                if wake_seen {
+                    "BLE wake advertised"
+                } else {
+                    "BLE wake unknown"
+                },
+                if wake_seen { GREEN } else { MUTED },
+            );
             text(&mut bar, 10, 20, &message, INK);
         }
         for (index, row) in target.chunks_exact_mut(width).enumerate() {
@@ -384,18 +412,79 @@ impl SessionStatus {
     }
 }
 
-fn checkout(options: &Options) -> Result<PathBuf, String> {
-    if let Some(path) = &options.ui_checkout {
-        return Ok(path.clone());
+#[derive(Clone)]
+enum SimulatorSource {
+    Checkout(PathBuf),
+    Bundled(PathBuf),
+}
+
+impl SimulatorSource {
+    fn flag(&self) -> &'static str {
+        match self {
+            Self::Checkout(_) => "--build-ui",
+            Self::Bundled(_) => "--ui",
+        }
+    }
+
+    fn path(&self) -> &Path {
+        match self {
+            Self::Checkout(path) | Self::Bundled(path) => path,
+        }
+    }
+}
+
+fn checkout_config() -> Option<PathBuf> {
+    Device::path().map(|path| path.with_file_name("ui-checkout"))
+}
+
+fn save_checkout(value: &str) -> Result<Option<PathBuf>, String> {
+    let path = checkout_config().ok_or("No configuration directory")?;
+    let value = value.trim();
+    if value.is_empty() {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        return Ok(None);
+    }
+    let checkout = Path::new(value);
+    if !checkout.is_absolute() || !checkout.join("crates/pupinui/Cargo.toml").is_file() {
+        return Err("Enter the absolute path to a pupinUI checkout".into());
+    }
+    let directory = path.parent().ok_or("Invalid configuration path")?;
+    std::fs::create_dir_all(directory)
+        .and_then(|()| std::fs::write(path, value))
+        .map_err(|error| format!("Saving simulator checkout: {error}"))?;
+    Ok(Some(checkout.into()))
+}
+
+fn simulator_source(
+    options: &Options,
+    saved_checkout: Option<&Path>,
+) -> Result<SimulatorSource, String> {
+    if let Some(path) = options.ui_checkout.as_deref().or(saved_checkout) {
+        return Ok(SimulatorSource::Checkout(path.into()));
     }
     if let Some(path) = std::env::var_os("PUPIN_WORKSPACE") {
-        return Ok(Path::new(&path).join("pupinUI"));
+        return Ok(SimulatorSource::Checkout(Path::new(&path).join("pupinUI")));
+    }
+    if let Some(binary) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            exe.parent()?
+                .parent()
+                .map(|prefix| prefix.join("lib/pupin-desktop/pupinui"))
+        })
+        .filter(|path| path.is_file())
+    {
+        return Ok(SimulatorSource::Bundled(binary));
     }
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(3)
-        .map(|root| root.join("pupinUI"))
-        .ok_or_else(|| "Set --ui-checkout to the pupinUI checkout".into())
+        .map(|root| SimulatorSource::Checkout(root.join("pupinUI")))
+        .ok_or_else(|| "Select a pupinUI checkout".into())
 }
 
 fn draw(
@@ -415,27 +504,37 @@ fn draw(
     }
     match page {
         Page::Home => {
-            fonts().m.draw(canvas, 10, 28, "CardputerZero", INK);
+            fonts().m.draw(canvas, 10, 38, "CardputerZero", INK);
             button(canvas, 10, 66, 300, "Run simulator");
             button(canvas, 10, 101, 300, "Connect to CardputerZero");
-            if status.bluetooth_paired {
-                text(canvas, 10, 143, "Bluetooth peer paired", MUTED);
-            }
+            button(canvas, 10, 136, 177, "Simulator settings");
+            text(
+                canvas,
+                10,
+                20,
+                if status.wake_advertised() {
+                    "BLE wake advertised"
+                } else {
+                    "BLE wake unknown"
+                },
+                MUTED,
+            );
         }
         Page::Connect => {
             for (index, (label, value)) in [
                 ("Wi-Fi", device.wifi.as_str()),
                 ("Code", code),
                 ("USB", device.usb.as_str()),
+                ("BLE", device.bluetooth.as_str()),
             ]
             .into_iter()
             .enumerate()
             {
-                let y = 29 + index as i32 * 24;
-                canvas.fill(10, y, 300, 22, PANEL);
+                let y = 27 + index as i32 * 20;
+                canvas.fill(10, y, 300, 18, PANEL);
                 let shown = if index == 1 {
                     "*".repeat(code.len())
-                } else if value.is_empty() && index == 2 {
+                } else if value.is_empty() && index >= 2 {
                     "Auto".into()
                 } else {
                     value
@@ -461,6 +560,22 @@ fn draw(
             button(canvas, 10, 139, 89, "Back");
             text(canvas, 108, 143, "Code for first pairing", MUTED);
         }
+        Page::Checkout(checkout) => {
+            text(canvas, 10, 32, "pupinUI checkout", INK);
+            canvas.fill(10, 56, 300, 24, PANEL);
+            let tail: String = checkout
+                .chars()
+                .rev()
+                .take(36)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            text(canvas, 16, 60, &tail, INK);
+            text(canvas, 10, 88, "Leave empty to use the default", MUTED);
+            button(canvas, 10, 139, 89, "Save");
+            button(canvas, 108, 139, 98, "Cancel");
+        }
         Page::Diagnostics { lines, offset, .. } => {
             for (row, line) in lines.iter().skip(*offset).take(6).enumerate() {
                 text(canvas, 10, 25 + row as i32 * 17, line, INK);
@@ -483,6 +598,10 @@ fn options_for(options: &Options) -> Options {
 
 pub fn dashboard(options: Options) -> Result<(), String> {
     let mut device = Device::load();
+    let mut saved_checkout = checkout_config()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
     let mut page = Page::Home;
     let mut rebuild = false;
     loop {
@@ -510,6 +629,7 @@ pub fn dashboard(options: Options) -> Result<(), String> {
         let mut job: Option<(mpsc::Receiver<Launch>, bool)> = None;
         let cancel = Arc::new(AtomicBool::new(false));
         let mut simulator = None;
+        let mut builds_ui = false;
         let selected = loop {
             if !window.is_open() {
                 cancel.store(true, Ordering::Relaxed);
@@ -520,8 +640,9 @@ pub fn dashboard(options: Options) -> Result<(), String> {
             }
             if let Some((pending, _)) = &job {
                 match poll(pending) {
-                    Some(Poll::Ready(Ok((session, child)))) => {
+                    Some(Poll::Ready(Ok((session, child, local_build)))) => {
                         simulator = child;
+                        builds_ui = local_build;
                         break Some(session);
                     }
                     Some(Poll::Ready(Err(error))) => {
@@ -548,7 +669,7 @@ pub fn dashboard(options: Options) -> Result<(), String> {
             } else if Instant::now() >= status_tick {
                 let target = device.clone();
                 status_job = Some(worker(move || target.status()));
-                status_tick = Instant::now() + Duration::from_secs(3);
+                status_tick = Instant::now() + Duration::from_secs(7);
             }
             draw(
                 &mut canvas,
@@ -594,17 +715,26 @@ pub fn dashboard(options: Options) -> Result<(), String> {
                         if (101.0..126.0).contains(&y) {
                             page = Page::Connect;
                         }
+                        if (136.0..161.0).contains(&y) {
+                            page = Page::Checkout(
+                                saved_checkout
+                                    .as_ref()
+                                    .map(|path| path.to_string_lossy().into_owned())
+                                    .unwrap_or_default(),
+                            );
+                        }
                     }
                 }
                 Page::Connect => {
                     let mut input = chars.borrow_mut();
                     if window.is_key_pressed(Key::Tab, KeyRepeat::No) {
-                        field = (field + 1) % 3;
+                        field = (field + 1) % 4;
                     }
                     let target = match field {
                         0 => &mut device.wifi,
                         1 => &mut code,
-                        _ => &mut device.usb,
+                        2 => &mut device.usb,
+                        _ => &mut device.bluetooth,
                     };
                     if window.is_key_pressed(Key::Backspace, KeyRepeat::Yes) {
                         target.pop();
@@ -613,19 +743,25 @@ pub fn dashboard(options: Options) -> Result<(), String> {
                     target.extend(
                         input
                             .drain(..)
-                            .filter(|ch| field != 1 || ch.is_ascii_digit())
+                            .filter(|ch| {
+                                if field == 1 {
+                                    ch.is_ascii_digit()
+                                } else {
+                                    ch.is_ascii_graphic()
+                                }
+                            })
                             .take(limit.saturating_sub(target.len())),
                     );
                     if window.is_key_pressed(Key::Enter, KeyRepeat::No) {
-                        action = Some(if field == 2 {
+                        action = Some(if field >= 2 {
                             Action::Usb
                         } else {
                             Action::Wifi
                         });
                     }
                     if let Some((x, y)) = click {
-                        if (29.0..99.0).contains(&y) {
-                            field = ((y as usize - 29) / 24).min(2);
+                        if (27.0..107.0).contains(&y) {
+                            field = ((y as usize - 27) / 20).min(3);
                         }
                         if (108.0..133.0).contains(&y) {
                             action = Some(if x < 160.0 { Action::Wifi } else { Action::Usb });
@@ -636,6 +772,28 @@ pub fn dashboard(options: Options) -> Result<(), String> {
                     }
                     if escape {
                         page = Page::Home;
+                    }
+                }
+                Page::Checkout(checkout_text) => {
+                    if window.is_key_pressed(Key::Backspace, KeyRepeat::Yes) {
+                        checkout_text.pop();
+                    }
+                    let capacity = 4096usize.saturating_sub(checkout_text.len());
+                    checkout_text.extend(chars.borrow_mut().drain(..).take(capacity));
+                    if escape
+                        || click.is_some_and(|(x, y)| (108.0..206.0).contains(&x) && y >= 139.0)
+                    {
+                        page = Page::Home;
+                    } else if window.is_key_pressed(Key::Enter, KeyRepeat::No)
+                        || click.is_some_and(|(x, y)| (10.0..99.0).contains(&x) && y >= 139.0)
+                    {
+                        match save_checkout(checkout_text) {
+                            Ok(path) => {
+                                saved_checkout = path;
+                                page = Page::Home;
+                            }
+                            Err(error) => page = diagnostics(error, false),
+                        }
                     }
                 }
                 Page::Diagnostics {
@@ -663,15 +821,20 @@ pub fn dashboard(options: Options) -> Result<(), String> {
                 let mut session = options_for(&options);
                 let target = device.clone();
                 let pair_code = std::mem::take(&mut code);
+                let local_checkout = saved_checkout.clone();
                 let cancelled = cancel.clone();
                 job = Some((
                     worker(move || -> Result<_, String> {
                         match action {
                             Action::Simulator => {
-                                let (child, endpoint) =
-                                    Simulator::start(&checkout(&session)?, &cancelled)?;
+                                let source = simulator_source(&session, local_checkout.as_deref())?;
+                                let (child, endpoint) = Simulator::start(&source, &cancelled)?;
                                 session.address = Some(endpoint);
-                                Ok((session, Some(child)))
+                                Ok((
+                                    session,
+                                    Some(child),
+                                    matches!(source, SimulatorSource::Checkout(_)),
+                                ))
                             }
                             Action::Wifi => {
                                 if target.wifi.is_empty() {
@@ -685,15 +848,15 @@ pub fn dashboard(options: Options) -> Result<(), String> {
                                     )?;
                                 }
                                 session.wifi = Some(target.wifi);
-                                Ok((session, None))
+                                Ok((session, None, false))
                             }
                             Action::Usb => {
-                                let status = target.status();
-                                let serial = status.usb_serial.ok_or(
+                                let (_, serial) = crate::status::usb(nonempty(&target.usb));
+                                let serial = serial.ok_or(
                                     "Connect one Cardputer via USB ADB or enter its serial",
                                 )?;
                                 session.serial = Some(serial);
-                                Ok((session, None))
+                                Ok((session, None, false))
                             }
                         }
                     }),
@@ -708,8 +871,12 @@ pub fn dashboard(options: Options) -> Result<(), String> {
         if let Some(serial) = &session.serial {
             device.usb = serial.clone();
         }
-        let header =
-            SessionStatus::new(device.clone(), simulator.is_some(), session.wifi.is_some());
+        let header = SessionStatus::new(
+            device.clone(),
+            simulator.is_some(),
+            builds_ui,
+            session.wifi.is_some(),
+        );
         page = match run(session, Some(header)) {
             Ok(SessionEnd::Rebuild) => {
                 rebuild = true;

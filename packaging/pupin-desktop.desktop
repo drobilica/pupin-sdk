@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Pupin Desktop
+Comment=Run the CardputerZero simulator or connect to a device
+Exec=/usr/bin/megalink-viewer
+Icon=pupin-desktop
+Terminal=false
+Categories=Development;

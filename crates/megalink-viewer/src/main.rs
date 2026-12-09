@@ -4,6 +4,8 @@ mod keyboard;
 mod layout;
 #[cfg(target_os = "linux")]
 mod status;
+#[cfg(target_os = "linux")]
+mod wake_advertisement;
 
 use megalink_client::{Link, describe};
 use megalink_proto::{Body, Decoder, FramePull, Key, KeyAction, SessionAccess, Wake};
@@ -225,7 +227,9 @@ fn run(
         Scale::X1
     };
     #[cfg(target_os = "linux")]
-    let header_height = if header.is_some() { 38 } else { 0 };
+    let header_height = header
+        .as_ref()
+        .map_or(0, |header| if header.simulator { 38 } else { 54 });
     #[cfg(not(target_os = "linux"))]
     let header_height = 0;
     let mut window = Window::new(
