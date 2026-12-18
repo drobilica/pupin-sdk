@@ -7,6 +7,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-26.04-arm
@@ -17,6 +20,9 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: ./tools/test-pupin-new
+      - run: python3 -B tools/test_update.py
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --locked --target aarch64-unknown-linux-musl --exclude megalink-viewer
+      - name: Tested ${{ github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
