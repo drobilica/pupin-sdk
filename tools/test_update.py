@@ -62,13 +62,23 @@ class Updates(unittest.TestCase):
             with self.assertRaises(ValueError):
                 update.latest()
 
+    def test_daily_retry(self):
+        pr = dict(user=dict(login='dependabot[bot]'), draft=False,
+                  head=dict(ref='dependabot/cargo/utilities', sha='abc'))
+        with tempfile.NamedTemporaryFile() as event, patch.dict(os.environ,
+                GITHUB_EVENT_NAME='schedule', GITHUB_EVENT_PATH=event.name), \
+                patch.object(merge, 'api', side_effect=[[pr, dict(pr, draft=True)],
+                             dict(workflow_runs=['newest', 'older'])]):
+            Path(event.name).write_text('{}')
+            self.assertEqual(list(merge.candidates()), ['newest'])
+
     def test_exact_merge(self):
         bot = {'login': 'dependabot[bot]'}
         repo = {'full_name': 'owner/repo'}
         branch = 'dependabot/cargo/updates'
         run = dict(path='.github/workflows/ci.yml', event='pull_request', conclusion='success',
                    actor=bot, head_repository=repo, head_branch=branch, head_sha='head', id=1, run_attempt=1)
-        pr = dict(user=bot, head=dict(repo=repo, ref=branch, sha='head'), base=dict(ref='main', sha='base'),
+        pr = dict(mergeable=True, user=bot, head=dict(repo=repo, ref=branch, sha='head'), base=dict(ref='main', sha='base'),
                   merge_commit_sha='tested', mergeable_state='clean', state='open', commits=1, draft=False,
                   requested_reviewers=[], requested_teams=[], labels=[])
         step = dict(name='Tested tested', conclusion='success')
@@ -91,7 +101,7 @@ class Updates(unittest.TestCase):
             self.assertEqual(cli.call_args.args[-3:], ('sha=tested', '-F', 'force=false'))
             for obj, change in [(step, dict(name='Tested stale')), (pr, dict(labels=[dict(name='hold')]))]:
                 with patch.dict(obj, change), self.assertRaises(ValueError):
-                    merge.main()
+                    merge.merge_tested(run)
 
     def test_independent_updates(self):
         old = lock() + '\n' + lock('rand')

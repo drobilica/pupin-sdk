@@ -8,16 +8,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import update
 
 
+class Hold(ValueError):
+    pass
+
+
 def require(ok, message):
     if not ok:
-        raise ValueError(message)
+        raise Hold(message)
 
 
 def validate(files):
     manifest = 'crates/pupinui/Cargo.toml'
     require(set(files) in ({'Cargo.lock'}, {manifest, 'Cargo.lock'}), 'unexpected changes')
     before, after = files['Cargo.lock']
-    update.check_removed(before, after, manifest in files)
+    try:
+        update.check_removed(before, after, manifest in files)
+    except ValueError as error:
+        raise Hold(str(error)) from error
     changes = update.changed(before, after)
     require(changes, 'no upgrades')
     if manifest in files:
@@ -27,7 +34,8 @@ def validate(files):
         update.verify_sdk(after, tag, sha)
         require(all(p['source'].startswith('git+') for p in changes), 'mixed SDK and crate updates')
     else:
-        require(all(update.eligible(p) for p in changes), 'dependency needs review')
+        for p in changes:
+            require(update.eligible(p), f"{p['name']} {p['version']} needs review or more time")
 
 
 def api(path, *args):
@@ -35,18 +43,36 @@ def api(path, *args):
     return json.loads(update.run('gh', 'api', f'repos/{repo}/{path}', *args))
 
 
-def main():
+def candidates():
+    event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+    if 'workflow_run' in event:
+        yield event['workflow_run']
+    elif os.environ['GITHUB_EVENT_NAME'] == 'schedule':
+        for pr in api('pulls?state=open&base=main&per_page=100'):
+            if (pr['user']['login'] != 'dependabot[bot]' or pr['draft']
+                    or not pr['head']['ref'].startswith('dependabot/cargo/')):
+                continue
+            head = pr['head']['sha']
+            runs = api(f'actions/workflows/ci.yml/runs?event=pull_request&head_sha={head}')
+            if runs['workflow_runs']:
+                yield runs['workflow_runs'][0]
+
+
+def merge_tested(run):
     repo = os.environ['GITHUB_REPOSITORY']
-    run = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())['workflow_run']
     bot = 'dependabot[bot]'
     require(run['path'] == '.github/workflows/ci.yml' and run['event'] == 'pull_request'
             and run['conclusion'] == 'success' and run['actor']['login'] == bot
             and run['head_repository']['full_name'] == repo
             and run['head_branch'].startswith('dependabot/cargo/'), 'unexpected run')
     head = run['head_sha']
-    [link] = api(f'commits/{head}/pulls')
+    links = api(f'commits/{head}/pulls')
+    require(len(links) == 1, 'ambiguous PR')
+    link = links[0]
     path = f"pulls/{link['number']}"
     base = update.run('git', 'rev-parse', 'HEAD')
+    if not api(path).get('mergeable'):
+        raise Hold('PR needs a fresh merge')
     update.run('git', 'fetch', '--no-tags', 'origin', f"refs/pull/{link['number']}/merge")
     merge = update.run('git', 'rev-parse', 'FETCH_HEAD')
     require(update.run('git', 'show', '-s', '--format=%P', merge) == f'{base} {head}', 'stale PR')
@@ -72,6 +98,19 @@ def main():
             and not api(path + '/reviews'), 'PR changed or held for review')
     api('git/refs/heads/main', '-X', 'PATCH', '-f', 'sha=' + merge, '-F', 'force=false')
     print('Advanced main to', merge)
+
+
+def main():
+    for run in candidates():
+        try:
+            merge_tested(run)
+            break
+        except Hold as error:
+            message = f"Held {run['head_branch']} at {run['head_sha'][:7]} — {error}"
+            print(message)
+            if 'GITHUB_STEP_SUMMARY' in os.environ:
+                with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+                    print(message, file=summary)
 
 
 if __name__ == '__main__':

@@ -1,5 +1,7 @@
 name: Merge tested Cargo updates
 on:
+  schedule:
+    - cron: '37 6 * * *'
   workflow_run:
     workflows: [ci]
     types: [completed]
@@ -12,6 +14,7 @@ permissions:
 jobs:
   merge:
     if: >-
+      github.event_name == 'schedule' ||
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.actor.login == 'dependabot[bot]' &&
