@@ -299,7 +299,7 @@ fn read_frames(
                     .map_err(FeedError::Transport)?,
             );
             if full {
-                first_frame = Some(now + TIMEOUT);
+                first_frame = Some(now + link.frame_timeout());
             }
         }
         for _ in 0..64 {

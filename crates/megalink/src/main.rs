@@ -148,7 +148,7 @@ fn step(link: &mut Link, s: &str) -> Result<(), String> {
             }
             match link.ask(
                 Body::FramePull(FramePull { full: true }),
-                Duration::from_secs(5),
+                link.frame_timeout(),
             )? {
                 Body::Frame(f) => {
                     let mut d = Decoder::new();

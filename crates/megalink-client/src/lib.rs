@@ -194,7 +194,7 @@ impl Link {
             stream.write_all(&token).map_err(|e| e.to_string())?;
         }
 
-        Self::hello(Transport::Plain(stream), forward, client)
+        Self::hello(Transport::Plain(stream), forward, client).map_err(|e| e.to_string())
     }
 
     pub fn open_ble(address: &str, client: &str) -> Result<Self, String> {
@@ -221,7 +221,7 @@ impl Link {
                     _ => WirelessOpenError::Unreachable(why),
                 }
             })?;
-            Self::hello(Transport::Ble(channel), None, client).map_err(WirelessOpenError::Other)
+            Self::hello(Transport::Ble(channel), None, client)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -265,14 +265,13 @@ impl Link {
                 _ => WirelessOpenError::Other(error.to_string()),
             })?;
         Self::hello(Transport::Wifi(Box::new(stream)), None, client)
-            .map_err(WirelessOpenError::Other)
     }
 
     fn hello(
         stream: Transport,
         forward: Option<(Option<String>, u16)>,
         client: &str,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, WirelessOpenError> {
         let mut link = Self {
             stream,
             reader: Reader::new(),
@@ -280,20 +279,43 @@ impl Link {
             welcome: Welcome::default(),
             forward,
         };
-        match link.ask(
+        let response = link.ask(
             Body::Hello(Hello {
                 version: VERSION,
                 caps: 0,
                 client: client.into(),
             }),
             Duration::from_secs(5),
-        )? {
+        );
+        match response.map_err(|error| {
+            #[cfg(target_os = "linux")]
+            if matches!(link.stream, Transport::Ble(_))
+                && (error == "no answer from the device"
+                    || error == "the device closed the connection"
+                    || error.starts_with("send: ")
+                    || error.starts_with("receive: "))
+            {
+                return WirelessOpenError::Unreachable(error);
+            }
+            WirelessOpenError::Other(error)
+        })? {
             Body::Welcome(welcome) => {
                 link.welcome = welcome;
                 Ok(link)
             }
-            other => Err(format!("no welcome: {}", describe(&other))),
+            other => Err(WirelessOpenError::Other(format!(
+                "no welcome: {}",
+                describe(&other)
+            ))),
         }
+    }
+
+    pub fn frame_timeout(&self) -> Duration {
+        #[cfg(target_os = "linux")]
+        if matches!(self.stream, Transport::Ble(_)) {
+            return Duration::from_secs(20);
+        }
+        Duration::from_secs(5)
     }
 
     pub fn welcome(&self) -> &Welcome {

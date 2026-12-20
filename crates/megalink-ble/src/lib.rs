@@ -60,6 +60,37 @@ fn parse(mac: &str) -> io::Result<[u8; 6]> {
     Ok(addr)
 }
 
+fn needs_connection(info: &str) -> bool {
+    let has = |field| info.lines().any(|line| line.trim() == field);
+    has("Bonded: yes") && has("Connected: no") && has("Blocked: no")
+}
+
+fn prepare_link(peer: &str) {
+    let bt = |limit: &str, args: &[&str]| {
+        std::process::Command::new("timeout")
+            .args(["-k", "1", limit, "bluetoothctl"])
+            .args(args)
+            .env("LC_ALL", "C")
+            .output()
+    };
+    let Ok(info) = bt("3", &["info", peer]) else {
+        return;
+    };
+    if info.status.success() && needs_connection(&String::from_utf8_lossy(&info.stdout)) {
+        let _ = bt("5", &["--timeout", "3", "scan", "le"]);
+        let _ = bt("12", &["connect", peer]);
+    }
+}
+
+fn connection_error(error: io::Error) -> io::Error {
+    // BlueZ can report ENOSYS in SO_ERROR after an aborted LE connection.
+    if error.raw_os_error() == Some(libc::ENOSYS) {
+        io::Error::new(io::ErrorKind::ConnectionAborted, error)
+    } else {
+        error
+    }
+}
+
 fn check(n: i32) -> io::Result<()> {
     if n < 0 {
         Err(io::Error::last_os_error())
@@ -190,6 +221,7 @@ impl Channel {
 
     pub fn connect(peer: &str) -> io::Result<Self> {
         let addr = Address::new(parse(peer)?, PSM);
+        prepare_link(peer);
         let stream = socket(0)?;
         let fd = stream.as_raw_fd();
         // SAFETY: addr and length describe a valid Linux sockaddr_l2.
@@ -211,7 +243,7 @@ impl Channel {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             if let Some(e) = stream.take_error()? {
-                return Err(e);
+                return Err(connection_error(e));
             }
         }
         stream.set_nonblocking(false)?;
@@ -256,6 +288,25 @@ impl Write for Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aborted_le_connection_can_retry() {
+        let kind = |code| connection_error(io::Error::from_raw_os_error(code)).kind();
+        assert_eq!(kind(libc::ENOSYS), io::ErrorKind::ConnectionAborted);
+        assert_eq!(kind(libc::EACCES), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn only_prepare_disconnected_bonds() {
+        let peer = "  Bonded: yes\n  Blocked: no\n  Connected: no";
+        assert!(needs_connection(peer));
+        for field in ["Bonded", "Blocked", "Connected"] {
+            assert!(!needs_connection(&peer.replace(field, "Other")));
+        }
+        assert!(!needs_connection(
+            &peer.replace("Connected: no", "Connected: yes")
+        ));
+    }
 
     #[test]
     fn require_secure_connections_with_full_key_size() {
