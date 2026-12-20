@@ -14,7 +14,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
-pub use transport::{Accepted, Access, Connection, Listener, LocalTcp};
+pub use transport::{Accepted, Access, Ble, Connection, Listener, LocalTcp};
 
 #[cfg(feature = "secure")]
 pub mod wireless;
@@ -395,7 +395,7 @@ impl<S: Screen, K: Keyboard> Server<S, K> {
                 id,
                 failure(
                     FailureCode::Unsupported,
-                    "Wi-Fi follows the display idle timer",
+                    "Wireless sessions follow the display idle timer",
                 ),
             );
             return;

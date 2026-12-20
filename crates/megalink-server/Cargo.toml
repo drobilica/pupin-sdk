@@ -10,6 +10,7 @@ description = "Shared megaLink server for Linux devices and simulation"
 secure = ["dep:megalink-secure"]
 
 [dependencies]
+megalink-ble = { path = "../megalink-ble" }
 megalink-secure = { path = "../megalink-secure", optional = true }
 libc = "0.2"
 megalink-proto = { path = "../megalink-proto" }

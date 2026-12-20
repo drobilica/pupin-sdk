@@ -12,6 +12,19 @@ tools that talk to a device. Everything here is MIT licensed, so anything can bu
 | [`megalink`](crates/megalink) | command line for a device over USB debugging: `megalink key:right until:">Terminal" shot:screen.png`, `megalink call:test:ping`; `megalink --help` lists the steps and engine APIs |
 | [`megalink-web`](crates/megalink-web) | local Linux companion for viewing the paired device in a browser |
 
+## Linux BLE
+
+On a Cardputer with BLE advertising and an authenticated LE bond to the PC,
+grant the PC access with `sudo /usr/lib/pupinos/megalinkctl ble-view PC_MAC`
+or `ble-control PC_MAC`. This replaces any previous BLE grant. Revoke it
+with `ble-disable` before unpairing. Wi-Fi wake enrollment is separate.
+
+Use `megalink --ble DEVICE_MAC access state` or
+`megalink-viewer --ble DEVICE_MAC` with the Cardputer's public Bluetooth
+address. The desktop connection page also accepts the address in BLE.
+The same megaLink messages travel over Linux LE credit-based channels
+on PSM 0x81. Wireless display, control and idle rules apply.
+
 ## Use
 
 Rust, static binaries. Pin a release tag:

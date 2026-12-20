@@ -1084,7 +1084,7 @@ checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 
 [[package]]
 name = "megalink"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "megalink-client",
  "megalink-proto",
@@ -1094,17 +1094,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "megalink-client"
-version = "1.1.4"
+name = "megalink-ble"
+version = "1.1.5"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "megalink-client"
+version = "1.1.5"
+dependencies = [
+ "libc",
+ "megalink-ble",
  "megalink-proto",
  "megalink-secure",
 ]
 
 [[package]]
 name = "megalink-proto"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "lz4_flex",
  "prost",
@@ -1112,7 +1120,7 @@ dependencies = [
 
 [[package]]
 name = "megalink-secure"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "hkdf 0.12.4",
  "libc",
@@ -1125,9 +1133,10 @@ dependencies = [
 
 [[package]]
 name = "megalink-server"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "libc",
+ "megalink-ble",
  "megalink-proto",
  "megalink-secure",
  "prost",
@@ -1137,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "megalink-sim"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "libc",
  "megalink-client",
@@ -1151,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "megalink-viewer"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "async-io",
  "futures-lite",
@@ -1168,7 +1177,7 @@ dependencies = [
 
 [[package]]
 name = "megalink-web"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "getrandom 0.4.3",
  "httparse",
@@ -1479,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "pupin-engine"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "libc",
  "megalink-proto",
@@ -1488,7 +1497,7 @@ dependencies = [
 
 [[package]]
 name = "pupin-gfx"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "libc",
  "minifb",

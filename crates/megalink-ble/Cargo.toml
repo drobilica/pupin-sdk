@@ -1,0 +1,10 @@
+[package]
+name = "megalink-ble"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license = "MIT"
+description = "Authenticated Linux LE credit-based channels for megaLink"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

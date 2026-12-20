@@ -11,7 +11,7 @@ mod wake_advertisement;
 #[cfg(target_os = "linux")]
 mod x11;
 
-use megalink_client::{Link, WifiOpenError, describe};
+use megalink_client::{Link, WirelessOpenError, describe};
 use megalink_proto::{
     Body, Decoder, FailureCode, FramePull, Key, KeyAction, SessionAccess, StatePull, Wake,
 };
@@ -27,13 +27,14 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: megalink-viewer [-s SERIAL | --connect HOST:PORT | --wifi HOST:PORT] [--photo PNG | --bare | --layout compact|handheld|rail|split|wide] [--ui-checkout PATH]";
+const USAGE: &str = "usage: megalink-viewer [-s SERIAL | --connect HOST:PORT | --wifi HOST:PORT | --ble MAC] [--photo PNG | --bare | --layout compact|handheld|rail|split|wide] [--ui-checkout PATH]";
 
 #[derive(Clone)]
 struct Options {
     serial: Option<String>,
     address: Option<String>,
     wifi: Option<String>,
+    ble: Option<String>,
     photo: Option<PathBuf>,
     style: layout::Style,
     #[cfg(target_os = "linux")]
@@ -46,6 +47,7 @@ impl Options {
             serial: None,
             address: None,
             wifi: None,
+            ble: None,
             photo: None,
             style: layout::Style::Compact,
             #[cfg(target_os = "linux")]
@@ -57,6 +59,7 @@ impl Options {
             match flag.as_str() {
                 "-s" => options.serial = Some(args.next().ok_or(USAGE)?),
                 "--connect" => options.address = Some(args.next().ok_or(USAGE)?),
+                "--ble" => options.ble = Some(args.next().ok_or(USAGE)?),
                 "--wifi" => options.wifi = Some(args.next().ok_or(USAGE)?),
                 "--photo" => options.photo = Some(args.next().ok_or(USAGE)?.into()),
                 #[cfg(target_os = "linux")]
@@ -81,6 +84,7 @@ impl Options {
             options.serial.is_some(),
             options.address.is_some(),
             options.wifi.is_some(),
+            options.ble.is_some(),
         ]
         .into_iter()
         .filter(|set| *set)
@@ -123,12 +127,14 @@ struct Latest {
 enum FeedWait {
     Display,
     Wifi,
+    Ble,
 }
 
 impl FeedWait {
     fn label(self) -> &'static str {
         match self {
             Self::Display => "Display asleep. Waiting for wake",
+            Self::Ble => "Waiting for BLE",
             Self::Wifi => "Waiting for Wi-Fi",
         }
     }
@@ -145,26 +151,32 @@ fn wait_for_feed(latest: &Mutex<Latest>, reason: FeedWait) -> Result<(), String>
     Ok(())
 }
 
-fn connect_wifi(
+fn connect_wireless(
+    ble: bool,
     address: &str,
     latest: &Mutex<Latest>,
     stop: &AtomicBool,
 ) -> Result<Option<Link>, String> {
-    wait_for_feed(latest, FeedWait::Wifi)?;
+    wait_for_feed(latest, if ble { FeedWait::Ble } else { FeedWait::Wifi })?;
     while !stop.load(Ordering::Relaxed) {
         let address = address.to_owned();
         let (sender, receiver) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
-            let _ = sender.send(Link::open_wifi_checked(&address, "megalink-viewer"));
+            let result = if ble {
+                Link::open_ble_checked(&address, "megalink-viewer")
+            } else {
+                Link::open_wifi_checked(&address, "megalink-viewer")
+            };
+            let _ = sender.send(result);
         });
         while !stop.load(Ordering::Relaxed) {
             match receiver.recv_timeout(Duration::from_millis(100)) {
                 Ok(Ok(link)) => return Ok(Some(link)),
-                Ok(Err(WifiOpenError::Other(error))) => return Err(error),
+                Ok(Err(WirelessOpenError::Other(error))) => return Err(error),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("Wi-Fi connection worker stopped".into());
+                    return Err("Wireless connection worker stopped".into());
                 }
-                Ok(Err(WifiOpenError::Unreachable(_))) => {
+                Ok(Err(WirelessOpenError::Unreachable(_))) => {
                     for _ in 0..20 {
                         if stop.load(Ordering::Relaxed) {
                             return Ok(None);
@@ -199,8 +211,9 @@ fn session(
     latest: &Mutex<Latest>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
-    if let Some(address) = options.wifi {
-        let Some(mut link) = connect_wifi(&address, latest, stop)? else {
+    let ble = options.ble.is_some();
+    if let Some(address) = options.ble.or(options.wifi) {
+        let Some(mut link) = connect_wireless(ble, &address, latest, stop)? else {
             return Ok(());
         };
         loop {
@@ -210,7 +223,7 @@ fn session(
                 Err(FeedError::Transport(_)) if stop.load(Ordering::Relaxed) => return Ok(()),
                 Err(FeedError::Transport(_)) => {}
             }
-            let Some(next) = connect_wifi(&address, latest, stop)? else {
+            let Some(next) = connect_wireless(ble, &address, latest, stop)? else {
                 return Ok(());
             };
             for _ in commands.try_iter().take(128) {}
@@ -231,7 +244,7 @@ fn read_frames(
     commands: &mpsc::Receiver<Key>,
     latest: &Mutex<Latest>,
     stop: &AtomicBool,
-    wifi: bool,
+    wireless: bool,
 ) -> Result<(), FeedError> {
     const TIMEOUT: Duration = Duration::from_secs(5);
     const STATE_INTERVAL: Duration = Duration::from_secs(1);
@@ -272,7 +285,7 @@ fn read_frames(
                 decoder = Decoder::new();
             }
         }
-        if wifi && state_request.is_none() && now >= next_state {
+        if wireless && state_request.is_none() && now >= next_state {
             let id = link
                 .send(Body::StatePull(StatePull {}))
                 .map_err(FeedError::Transport)?;
@@ -348,7 +361,8 @@ fn read_frames(
                     );
                     continue;
                 }
-                Some(Body::Failure(failure)) if wifi && failure.code() == FailureCode::Busy => {}
+                Some(Body::Failure(failure)) if wireless && failure.code() == FailureCode::Busy => {
+                }
                 Some(other) => return Err(FeedError::Protocol(describe(&other))),
                 None => return Err(FeedError::Protocol("empty frame reply".into())),
             }
@@ -723,7 +737,10 @@ fn dispatch() -> Result<(), String> {
     match Options::parse() {
         #[cfg(target_os = "linux")]
         Ok(Some(options))
-            if options.serial.is_none() && options.address.is_none() && options.wifi.is_none() =>
+            if options.serial.is_none()
+                && options.address.is_none()
+                && options.wifi.is_none()
+                && options.ble.is_none() =>
         {
             dashboard::dashboard(options)
         }

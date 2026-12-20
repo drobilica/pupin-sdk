@@ -12,3 +12,4 @@ megalink-proto = { path = "../megalink-proto" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+megalink-ble = { path = "../megalink-ble" }

@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 
 /// How long a call that goes on after its reply, such as a Wi-Fi connect, is waited for.
 const PENDING_WAIT: Duration = Duration::from_secs(60);
-const USAGE: &str = "usage: megalink [-s SERIAL | --connect HOST:PORT | --wifi HOST:PORT] STEP...
+const USAGE: &str = "usage: megalink [-s SERIAL | --connect HOST:PORT | --wifi HOST:PORT | --ble MAC] STEP...
        megalink --pair HOST:PORT [--name NAME]
 
-Uses USB debugging by default. Use --connect for a local simulator and --wifi for a paired device.
+Use --ble with a bonded, enrolled Linux LE peer. Uses USB debugging by default. Use --connect for a local simulator and --wifi for a paired device.
 
 steps:
   key:NAME          tap a key (up down left right enter esc back tab help, char:x, ctrl:c,
@@ -320,11 +320,13 @@ fn step(link: &mut Link, s: &str) -> Result<(), String> {
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
     let (mut serial, mut connect, mut wifi, mut pair, mut name) = (None, None, None, None, None);
+    let mut ble = None;
     while let Some(a) = args.peek() {
         let destination = match a.as_str() {
             "-s" => &mut serial,
             "--connect" => &mut connect,
             "--wifi" => &mut wifi,
+            "--ble" => &mut ble,
             "--pair" => &mut pair,
             "--name" => &mut name,
             "-h" | "--help" => {
@@ -347,6 +349,7 @@ fn main() -> ExitCode {
         serial.is_some(),
         connect.is_some(),
         wifi.is_some(),
+        ble.is_some(),
         pair.is_some(),
     ]
     .into_iter()
@@ -391,7 +394,9 @@ fn main() -> ExitCode {
         eprintln!("megalink: {e}");
         return ExitCode::from(2);
     }
-    let connection = if let Some(address) = wifi {
+    let connection = if let Some(address) = ble {
+        Link::open_ble(&address, "megalink-cli")
+    } else if let Some(address) = wifi {
         Link::open_wifi(&address, "megalink-cli")
     } else {
         Link::open(serial, connect, "megalink-cli")

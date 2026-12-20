@@ -22,15 +22,19 @@ pub struct Link {
 }
 
 enum Transport {
+    #[cfg(target_os = "linux")]
+    Ble(megalink_ble::Channel),
     Plain(TcpStream),
     Wifi(Box<megalink_secure::SecureStream>),
 }
 
 impl Transport {
-    fn socket(&self) -> &TcpStream {
+    fn tcp(&self) -> Option<&TcpStream> {
         match self {
-            Self::Plain(socket) => socket,
-            Self::Wifi(stream) => stream.socket(),
+            #[cfg(target_os = "linux")]
+            Self::Ble(_) => None,
+            Self::Plain(socket) => Some(socket),
+            Self::Wifi(stream) => Some(stream.socket()),
         }
     }
 }
@@ -38,6 +42,8 @@ impl Transport {
 impl Read for Transport {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::Ble(channel) => channel.read(buf),
             Self::Plain(socket) => socket.read(buf),
             Self::Wifi(stream) => stream.read(buf),
         }
@@ -47,6 +53,8 @@ impl Read for Transport {
 impl Write for Transport {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::Ble(channel) => channel.write(buf),
             Self::Plain(socket) => socket.write(buf),
             Self::Wifi(stream) => stream.write(buf),
         }
@@ -54,19 +62,23 @@ impl Write for Transport {
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::Ble(channel) => channel.flush(),
             Self::Plain(socket) => socket.flush(),
             Self::Wifi(stream) => stream.flush(),
         }
     }
 }
 
+pub type WifiOpenError = WirelessOpenError;
+
 #[derive(Debug)]
-pub enum WifiOpenError {
+pub enum WirelessOpenError {
     Unreachable(String),
     Other(String),
 }
 
-impl std::fmt::Display for WifiOpenError {
+impl std::fmt::Display for WirelessOpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unreachable(message) | Self::Other(message) => f.write_str(message),
@@ -74,12 +86,12 @@ impl std::fmt::Display for WifiOpenError {
     }
 }
 
-impl std::error::Error for WifiOpenError {}
+impl std::error::Error for WirelessOpenError {}
 
-fn wifi_socket(address: &str) -> Result<TcpStream, WifiOpenError> {
+fn wifi_socket(address: &str) -> Result<TcpStream, WirelessOpenError> {
     let addresses: Vec<_> = address
         .to_socket_addrs()
-        .map_err(|error| WifiOpenError::Other(format!("{address}: {error}")))?
+        .map_err(|error| WirelessOpenError::Other(format!("{address}: {error}")))?
         .take(4)
         .collect();
     let mut last = None;
@@ -90,8 +102,8 @@ fn wifi_socket(address: &str) -> Result<TcpStream, WifiOpenError> {
         }
     }
     Err(match last {
-        Some(error) => WifiOpenError::Unreachable(format!("{address}: {error}")),
-        None => WifiOpenError::Other(format!("{address}: no address")),
+        Some(error) => WirelessOpenError::Unreachable(format!("{address}: {error}")),
+        None => WirelessOpenError::Other(format!("{address}: no address")),
     })
 }
 
@@ -114,7 +126,9 @@ pub fn pair_wifi_in(store: &Store, address: &str, code: &str, name: &str) -> Res
 
 impl Drop for Link {
     fn drop(&mut self) {
-        let _ = self.stream.socket().shutdown(Shutdown::Both);
+        if let Some(socket) = self.stream.tcp() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
         if let Some((serial, port)) = self.forward.take() {
             let _ = adb(&serial)
                 .args(["forward", "--remove", &format!("tcp:{port}")])
@@ -183,6 +197,39 @@ impl Link {
         Self::hello(Transport::Plain(stream), forward, client)
     }
 
+    pub fn open_ble(address: &str, client: &str) -> Result<Self, String> {
+        for attempt in 0..3 {
+            match Self::open_ble_checked(address, client) {
+                Err(WirelessOpenError::Unreachable(_)) if attempt < 2 => {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                result => return result.map_err(|e| e.to_string()),
+            }
+        }
+        unreachable!()
+    }
+
+    pub fn open_ble_checked(address: &str, client: &str) -> Result<Self, WirelessOpenError> {
+        #[cfg(target_os = "linux")]
+        {
+            let channel = megalink_ble::Channel::connect(address).map_err(|e| {
+                let why = format!("BLE {address}: {e}");
+                match e.kind() {
+                    std::io::ErrorKind::InvalidInput
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::Unsupported => WirelessOpenError::Other(why),
+                    _ => WirelessOpenError::Unreachable(why),
+                }
+            })?;
+            Self::hello(Transport::Ble(channel), None, client).map_err(WirelessOpenError::Other)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (address, client);
+            Err(WirelessOpenError::Other("BLE requires Linux".into()))
+        }
+    }
+
     pub fn open_wifi(address: &str, client: &str) -> Result<Self, String> {
         Self::open_wifi_checked(address, client).map_err(|error| error.to_string())
     }
@@ -191,29 +238,34 @@ impl Link {
         Self::open_paired_wifi(store, address, client).map_err(|error| error.to_string())
     }
 
-    pub fn open_wifi_checked(address: &str, client: &str) -> Result<Self, WifiOpenError> {
-        let store = Store::client().map_err(|error| WifiOpenError::Other(error.to_string()))?;
+    pub fn open_wifi_checked(address: &str, client: &str) -> Result<Self, WirelessOpenError> {
+        let store = Store::client().map_err(|error| WirelessOpenError::Other(error.to_string()))?;
         Self::open_paired_wifi(&store, address, client)
     }
 
-    fn open_paired_wifi(store: &Store, address: &str, client: &str) -> Result<Self, WifiOpenError> {
+    fn open_paired_wifi(
+        store: &Store,
+        address: &str,
+        client: &str,
+    ) -> Result<Self, WirelessOpenError> {
         let peer = store
             .pin(address)
-            .map_err(|error| WifiOpenError::Other(error.to_string()))?
+            .map_err(|error| WirelessOpenError::Other(error.to_string()))?
             .ok_or_else(|| {
-                WifiOpenError::Other("pair this address first with megalink --pair".into())
+                WirelessOpenError::Other("pair this address first with megalink --pair".into())
             })?;
         let identity = store
             .identity()
-            .map_err(|error| WifiOpenError::Other(error.to_string()))?;
+            .map_err(|error| WirelessOpenError::Other(error.to_string()))?;
         let stream = megalink_secure::connect_client(wifi_socket(address)?, &identity, &peer)
             .map_err(|error| match error.kind() {
                 std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
-                    WifiOpenError::Unreachable(error.to_string())
+                    WirelessOpenError::Unreachable(error.to_string())
                 }
-                _ => WifiOpenError::Other(error.to_string()),
+                _ => WirelessOpenError::Other(error.to_string()),
             })?;
-        Self::hello(Transport::Wifi(Box::new(stream)), None, client).map_err(WifiOpenError::Other)
+        Self::hello(Transport::Wifi(Box::new(stream)), None, client)
+            .map_err(WirelessOpenError::Other)
     }
 
     fn hello(
@@ -253,10 +305,11 @@ impl Link {
         let bytes = Envelope::new(self.next, body)
             .to_wire()
             .map_err(|e| e.to_string())?;
-        self.stream
-            .socket()
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .map_err(|e| e.to_string())?;
+        if let Some(socket) = self.stream.tcp() {
+            socket
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .map_err(|e| e.to_string())?;
+        }
         self.stream
             .write_all(&bytes)
             .and_then(|()| self.stream.flush())
@@ -278,10 +331,15 @@ impl Link {
             if left.is_zero() {
                 return Ok(None);
             }
-            self.stream
-                .socket()
-                .set_read_timeout(Some(left))
-                .map_err(|e| e.to_string())?;
+            if let Some(socket) = self.stream.tcp() {
+                socket
+                    .set_read_timeout(Some(left))
+                    .map_err(|e| e.to_string())?;
+            }
+            #[cfg(target_os = "linux")]
+            if let Transport::Ble(ble) = &self.stream {
+                ble.read_timeout(left).map_err(|e| e.to_string())?;
+            }
             match self.stream.read(&mut buf) {
                 Ok(0) => return Err("the device closed the connection".into()),
                 Ok(count) => self.reader.push(&buf[..count]),

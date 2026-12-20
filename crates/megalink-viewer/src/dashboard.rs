@@ -117,7 +117,7 @@ pub fn print_status(args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     let status = device.status();
     for (name, state) in status.entries() {
-        let suffix = if matches!(name, "BT" | "BLE") {
+        let suffix = if name == "BT" {
             " (megaLink unavailable)"
         } else {
             ""
@@ -254,6 +254,7 @@ impl InputCallback for TextInput {
 enum Action {
     Simulator,
     Wifi,
+    Ble,
     Usb,
 }
 
@@ -334,7 +335,7 @@ pub struct SessionStatus {
     device: Device,
     pub simulator: bool,
     pub builds_ui: bool,
-    pub wifi: bool,
+    transport: Action,
     last: Status,
     tick: Instant,
     pending: Option<mpsc::Receiver<Status>>,
@@ -342,12 +343,12 @@ pub struct SessionStatus {
 }
 
 impl SessionStatus {
-    fn new(device: Device, simulator: bool, builds_ui: bool, wifi: bool) -> Self {
+    fn new(device: Device, simulator: bool, builds_ui: bool, transport: Action) -> Self {
         Self {
             device,
             simulator,
             builds_ui,
-            wifi,
+            transport,
             last: Status::default(),
             tick: Instant::now(),
             pending: None,
@@ -390,7 +391,9 @@ impl SessionStatus {
                 self.tick = Instant::now() + Duration::from_secs(7);
             }
             if connected {
-                if self.wifi {
+                if matches!(self.transport, Action::Ble) {
+                    self.last.ble = State::Active;
+                } else if matches!(self.transport, Action::Wifi) {
                     self.last.wifi = State::Active;
                 } else if matches!(self.last.usb, State::Connected | State::Active) {
                     self.last.usb = State::Active;
@@ -406,7 +409,12 @@ impl SessionStatus {
                 bar.fill(x, 10, 6, 6, color);
                 text(bar, x + 10, 4, label, color);
             }
-            let active = if self.wifi { "Wi-Fi" } else { "USB" };
+            let active = match self.transport {
+                Action::Wifi => "Wi-Fi",
+                Action::Ble => "BLE",
+                Action::Usb => "USB",
+                Action::Simulator => "Simulator",
+            };
             let message = if connected {
                 format!("{active} in use / {}", access.unwrap_or("Unreported"))
             } else {
@@ -678,8 +686,9 @@ fn draw(
                 );
                 text(canvas, 72, y + 2, &shown, INK);
             }
-            button(canvas, 10, 108, 145, "Connect Wi-Fi");
-            button(canvas, 163, 108, 147, "Connect USB");
+            button(canvas, 10, 108, 96, "Wi-Fi");
+            button(canvas, 112, 108, 96, "USB");
+            button(canvas, 214, 108, 96, "BLE");
             button(canvas, 10, 139, 89, "Back");
             text(canvas, 108, 143, "Code for first pairing", MUTED);
         }
@@ -716,6 +725,7 @@ fn options_for(options: &Options) -> Options {
     session.serial = None;
     session.address = None;
     session.wifi = None;
+    session.ble = None;
     session
 }
 
@@ -876,10 +886,10 @@ pub fn dashboard(options: Options) -> Result<(), String> {
                             .take(limit.saturating_sub(target.len())),
                     );
                     if window.is_key_pressed(Key::Enter, KeyRepeat::No) {
-                        action = Some(if field >= 2 {
-                            Action::Usb
-                        } else {
-                            Action::Wifi
+                        action = Some(match field {
+                            2 => Action::Usb,
+                            3 => Action::Ble,
+                            _ => Action::Wifi,
                         });
                     }
                     if let Some((x, y)) = click {
@@ -887,7 +897,12 @@ pub fn dashboard(options: Options) -> Result<(), String> {
                             field = ((y as usize - 27) / 20).min(3);
                         }
                         if (108.0..133.0).contains(&y) {
-                            action = Some(if x < 160.0 { Action::Wifi } else { Action::Usb });
+                            action = match x as usize {
+                                10..106 => Some(Action::Wifi),
+                                112..208 => Some(Action::Usb),
+                                214..310 => Some(Action::Ble),
+                                _ => None,
+                            };
                         }
                         if x < 100.0 && y >= 139.0 {
                             page = Page::Home;
@@ -973,6 +988,13 @@ pub fn dashboard(options: Options) -> Result<(), String> {
                                 session.wifi = Some(target.wifi);
                                 Ok((session, None, false))
                             }
+                            Action::Ble => {
+                                if target.bluetooth.is_empty() {
+                                    return Err("Enter the bonded Cardputer BLE address".into());
+                                }
+                                session.ble = Some(target.bluetooth);
+                                Ok((session, None, false))
+                            }
                             Action::Usb => {
                                 let (_, serial) = crate::status::usb(nonempty(&target.usb));
                                 let serial = serial.ok_or(
@@ -997,7 +1019,15 @@ pub fn dashboard(options: Options) -> Result<(), String> {
             device.clone(),
             simulator.is_some(),
             builds_ui,
-            session.wifi.is_some(),
+            if session.ble.is_some() {
+                Action::Ble
+            } else if session.wifi.is_some() {
+                Action::Wifi
+            } else if simulator.is_some() {
+                Action::Simulator
+            } else {
+                Action::Usb
+            },
         );
         let remote = !header.simulator;
         page = match run(session, Some((&mut window, header, &desktop))) {
