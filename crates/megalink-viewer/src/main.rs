@@ -11,7 +11,7 @@ mod wake_advertisement;
 #[cfg(target_os = "linux")]
 mod x11;
 
-use megalink_client::{Link, WirelessOpenError, describe};
+use megalink_client::{Link, WirelessOpenError, WirelessTarget, describe};
 use megalink_proto::{
     Body, Decoder, FailureCode, FramePull, Key, KeyAction, SessionAccess, StatePull, Wake,
 };
@@ -27,7 +27,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: megalink-viewer [-s SERIAL | --connect HOST:PORT | --wifi HOST:PORT | --ble MAC] [--photo PNG | --bare | --layout compact|handheld|rail|split|wide] [--ui-checkout PATH]";
+const USAGE: &str = "usage: megalink-viewer [-s SERIAL | --connect HOST:PORT | --wifi HOST:PORT [--ble MAC] | --ble MAC] [--photo PNG | --bare | --layout compact|handheld|rail|split|wide] [--ui-checkout PATH]";
 
 #[derive(Clone)]
 struct Options {
@@ -83,8 +83,7 @@ impl Options {
         if [
             options.serial.is_some(),
             options.address.is_some(),
-            options.wifi.is_some(),
-            options.ble.is_some(),
+            options.wifi.is_some() || options.ble.is_some(),
         ]
         .into_iter()
         .filter(|set| *set)
@@ -121,6 +120,7 @@ struct Latest {
     waiting: Option<FeedWait>,
     stopped: bool,
     access: Option<SessionAccess>,
+    transport: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,21 +152,27 @@ fn wait_for_feed(latest: &Mutex<Latest>, reason: FeedWait) -> Result<(), String>
 }
 
 fn connect_wireless(
-    ble: bool,
-    address: &str,
+    target: &WirelessTarget,
+    failed_wifi: bool,
     latest: &Mutex<Latest>,
     stop: &AtomicBool,
 ) -> Result<Option<Link>, String> {
-    wait_for_feed(latest, if ble { FeedWait::Ble } else { FeedWait::Wifi })?;
-    while !stop.load(Ordering::Relaxed) {
-        let address = address.to_owned();
+    let waiting = match target {
+        WirelessTarget::Ble(_) => FeedWait::Ble,
+        WirelessTarget::Wifi {
+            fallback: Some(_), ..
+        } if failed_wifi => FeedWait::Ble,
+        WirelessTarget::Wifi { .. } => FeedWait::Wifi,
+    };
+    wait_for_feed(latest, waiting)?;
+    for attempt in 1..=3 {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let target = target.clone();
         let (sender, receiver) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
-            let result = if ble {
-                Link::open_ble_checked(&address, "megalink-viewer")
-            } else {
-                Link::open_wifi_checked(&address, "megalink-viewer")
-            };
+            let result = target.open_once("megalink-viewer", failed_wifi);
             let _ = sender.send(result);
         });
         while !stop.load(Ordering::Relaxed) {
@@ -176,7 +182,10 @@ fn connect_wireless(
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err("Wireless connection worker stopped".into());
                 }
-                Ok(Err(WirelessOpenError::Unreachable(_))) => {
+                Ok(Err(WirelessOpenError::Unreachable(error))) => {
+                    if attempt == 3 {
+                        return Err(error);
+                    }
                     for _ in 0..20 {
                         if stop.load(Ordering::Relaxed) {
                             return Ok(None);
@@ -197,6 +206,15 @@ enum FeedError {
     Protocol(String),
 }
 
+impl From<WirelessOpenError> for FeedError {
+    fn from(error: WirelessOpenError) -> Self {
+        match error {
+            WirelessOpenError::Unreachable(message) => Self::Transport(message),
+            WirelessOpenError::Other(message) => Self::Protocol(message),
+        }
+    }
+}
+
 impl FeedError {
     fn message(self) -> String {
         match self {
@@ -211,24 +229,34 @@ fn session(
     latest: &Mutex<Latest>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
-    let ble = options.ble.is_some();
-    if let Some(address) = options.ble.or(options.wifi) {
-        let Some(mut link) = connect_wireless(ble, &address, latest, stop)? else {
-            return Ok(());
-        };
-        loop {
-            match read_frames(link, &commands, latest, stop, true) {
-                Ok(()) => return Ok(()),
-                Err(FeedError::Protocol(message)) => return Err(message),
-                Err(FeedError::Transport(_)) if stop.load(Ordering::Relaxed) => return Ok(()),
-                Err(FeedError::Transport(_)) => {}
+    if let Some(target) = WirelessTarget::new(options.wifi, options.ble) {
+        let mut previous = None;
+        let mut failures = 0;
+        let mut failed_wifi = false;
+        while let Some(link) = connect_wireless(&target, failed_wifi, latest, stop)? {
+            failed_wifi = !link.is_ble();
+            if let Some(old) = &previous {
+                megalink_client::check_session(old, link.welcome())?;
             }
-            let Some(next) = connect_wireless(ble, &address, latest, stop)? else {
-                return Ok(());
-            };
+            previous = Some(link.welcome().clone());
             for _ in commands.try_iter().take(128) {}
-            link = next;
+            match read_frames(link, &commands, latest, stop, true) {
+                Ok(()) => break,
+                Err(FeedError::Protocol(message)) => return Err(message),
+                Err(FeedError::Transport(_)) if stop.load(Ordering::Relaxed) => break,
+                Err(FeedError::Transport(message)) => {
+                    let current = latest.lock().map_err(|_| "viewer state unavailable")?;
+                    if !current.pixels.is_empty() || current.waiting == Some(FeedWait::Display) {
+                        failures = 0;
+                    }
+                    failures += 1;
+                    if failures >= 3 {
+                        return Err(message);
+                    }
+                }
+            }
         }
+        return Ok(());
     }
     let mut link = Link::open(options.serial, options.address, "megalink-viewer")?;
     let _ = link.done(Body::Wake(Wake {}), Duration::from_secs(3));
@@ -250,10 +278,13 @@ fn read_frames(
     const STATE_INTERVAL: Duration = Duration::from_secs(1);
 
     let access = link.welcome().access();
-    latest
-        .lock()
-        .map_err(|_| FeedError::Protocol("viewer state unavailable".into()))?
-        .access = Some(access);
+    {
+        let mut shared = latest
+            .lock()
+            .map_err(|_| FeedError::Protocol("viewer state unavailable".into()))?;
+        shared.access = Some(access);
+        shared.transport = wireless.then_some(if link.is_ble() { "BLE" } else { "Wi-Fi" });
+    }
     let mut decoder = Decoder::new();
     let mut screen_on = true;
     let mut first_frame = None;
@@ -286,18 +317,13 @@ fn read_frames(
             }
         }
         if wireless && state_request.is_none() && now >= next_state {
-            let id = link
-                .send(Body::StatePull(StatePull {}))
-                .map_err(FeedError::Transport)?;
+            let id = link.send_checked(Body::StatePull(StatePull {}))?;
             state_request = Some((id, now + TIMEOUT));
             next_state = now + STATE_INTERVAL;
         }
         if screen_on && frame_request.is_none() {
             let full = !decoder.synced();
-            frame_request = Some(
-                link.send(Body::FramePull(FramePull { full }))
-                    .map_err(FeedError::Transport)?,
-            );
+            frame_request = Some(link.send_checked(Body::FramePull(FramePull { full }))?);
             if full {
                 first_frame = Some(now + link.frame_timeout());
             }
@@ -310,17 +336,14 @@ fn read_frames(
                 Ok(key) => {
                     if access != SessionAccess::View && (screen_on || key.action() == KeyAction::Up)
                     {
-                        link.send(Body::Key(key)).map_err(FeedError::Transport)?;
+                        link.send_checked(Body::Key(key))?;
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             }
         }
-        let Some(message) = link
-            .receive(Duration::from_millis(16))
-            .map_err(FeedError::Transport)?
-        else {
+        let Some(message) = link.receive_checked(Duration::from_millis(16))? else {
             continue;
         };
         if state_request.is_some_and(|(id, _)| message.id == id) {
@@ -528,7 +551,10 @@ fn run(
                 if let Some(access) = frame.access.take() {
                     view_only = access == SessionAccess::View;
                     if !simulator_layout {
-                        title = format!("megaLink · {}", access.label());
+                        title = match frame.transport {
+                            Some(route) => format!("megaLink · {route} · {}", access.label()),
+                            None => format!("megaLink · {}", access.label()),
+                        };
                     }
                     #[cfg(target_os = "linux")]
                     {
@@ -588,7 +614,11 @@ fn run(
             window
                 .update_with_buffer(&buffer, width, height)
                 .map_err(|e| e.to_string())?;
-            if view_only {
+            if view_only || matches!(waiting, Some(FeedWait::Wifi | FeedWait::Ble)) {
+                pressed.clear();
+                down.clear();
+                mouse_key = None;
+                mods = keyboard::Modifiers::default();
                 mouse_down = window.get_mouse_down(MouseButton::Left);
                 edges.borrow_mut().clear();
                 continue;

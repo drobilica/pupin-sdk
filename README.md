@@ -53,6 +53,26 @@ megalink-viewer --wifi DEVICE_IP:7878
 Enter the eight-digit code shown on the CardputerZero. Select a paired device in Settings to
 revoke it. Wi-Fi sessions follow the device's screen and Wi-Fi idle settings.
 
+### Wireless recovery
+
+On Linux, supply both addresses of the same device to enable BLE fallback.
+Pair Wi-Fi and enroll the BLE bond separately first.
+
+```sh
+megalink --wifi DEVICE_IP:7878 --ble DEVICE_MAC access state
+megalink-viewer --wifi DEVICE_IP:7878 --ble DEVICE_MAC
+```
+
+The CLI and viewer start on Wi-Fi. If Wi-Fi is unreachable or stalls mid-session,
+they try BLE first on recovery. Pairing and access errors stop recovery.
+A single address keeps retries on that transport. Each connection gets up to
+three rounds. After a disconnect, the device label, protocol version and
+access must still match. The CLI refreshes state and retries an interrupted
+state, text, app list, engine list or full screenshot read once. The viewer
+drops queued input and requests a fresh frame. Keys, wake requests and engine
+calls are never replayed. If a reply was lost, check the result before
+repeating the command. Streaming subscriptions end with their session.
+
 ## Browser viewer
 
 On Linux, build `megalink-web` with `cargo build --locked -p megalink-web`. The device needs

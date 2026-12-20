@@ -11,10 +11,16 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 pub mod local;
 
+mod wireless;
+pub use wireless::{WirelessTarget, check_session};
+
+type Reopen = Box<dyn Fn(&Welcome, bool) -> Result<(Link, Body), String> + Send + Sync>;
+
 const SOCKET: &str = "/run/megalink/megalink.sock";
 
 pub struct Link {
     stream: Transport,
+    reopen: Option<Reopen>,
     reader: Reader,
     next: u32,
     welcome: Welcome,
@@ -22,6 +28,7 @@ pub struct Link {
 }
 
 enum Transport {
+    Closed,
     #[cfg(target_os = "linux")]
     Ble(megalink_ble::Channel),
     Plain(TcpStream),
@@ -31,6 +38,7 @@ enum Transport {
 impl Transport {
     fn tcp(&self) -> Option<&TcpStream> {
         match self {
+            Self::Closed => None,
             #[cfg(target_os = "linux")]
             Self::Ble(_) => None,
             Self::Plain(socket) => Some(socket),
@@ -42,6 +50,7 @@ impl Transport {
 impl Read for Transport {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
+            Self::Closed => Err(std::io::ErrorKind::NotConnected.into()),
             #[cfg(target_os = "linux")]
             Self::Ble(channel) => channel.read(buf),
             Self::Plain(socket) => socket.read(buf),
@@ -53,6 +62,7 @@ impl Read for Transport {
 impl Write for Transport {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
+            Self::Closed => Err(std::io::ErrorKind::NotConnected.into()),
             #[cfg(target_os = "linux")]
             Self::Ble(channel) => channel.write(buf),
             Self::Plain(socket) => socket.write(buf),
@@ -62,6 +72,7 @@ impl Write for Transport {
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
+            Self::Closed => Err(std::io::ErrorKind::NotConnected.into()),
             #[cfg(target_os = "linux")]
             Self::Ble(channel) => channel.flush(),
             Self::Plain(socket) => socket.flush(),
@@ -88,10 +99,24 @@ impl std::fmt::Display for WirelessOpenError {
 
 impl std::error::Error for WirelessOpenError {}
 
+fn wire_error(context: &str, error: std::io::Error) -> WirelessOpenError {
+    use std::io::ErrorKind::*;
+    let message = format!("{context}: {error}");
+    match error.kind() {
+        ConnectionAborted | ConnectionRefused | ConnectionReset | UnexpectedEof | NotConnected
+        | TimedOut | WouldBlock | WriteZero | BrokenPipe | NetworkDown | NetworkUnreachable
+        | HostUnreachable => WirelessOpenError::Unreachable(message),
+        _ => WirelessOpenError::Other(message),
+    }
+}
+
 fn wifi_socket(address: &str) -> Result<TcpStream, WirelessOpenError> {
     let addresses: Vec<_> = address
         .to_socket_addrs()
-        .map_err(|error| WirelessOpenError::Other(format!("{address}: {error}")))?
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::InvalidInput => WirelessOpenError::Other(error.to_string()),
+            _ => WirelessOpenError::Unreachable(format!("{address}: {error}")),
+        })?
         .take(4)
         .collect();
     let mut last = None;
@@ -103,7 +128,7 @@ fn wifi_socket(address: &str) -> Result<TcpStream, WirelessOpenError> {
     }
     Err(match last {
         Some(error) => WirelessOpenError::Unreachable(format!("{address}: {error}")),
-        None => WirelessOpenError::Other(format!("{address}: no address")),
+        None => WirelessOpenError::Unreachable(format!("{address}: no address")),
     })
 }
 
@@ -198,15 +223,7 @@ impl Link {
     }
 
     pub fn open_ble(address: &str, client: &str) -> Result<Self, String> {
-        for attempt in 0..3 {
-            match Self::open_ble_checked(address, client) {
-                Err(WirelessOpenError::Unreachable(_)) if attempt < 2 => {
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-                result => return result.map_err(|e| e.to_string()),
-            }
-        }
-        unreachable!()
+        WirelessTarget::Ble(address.into()).connect(client)
     }
 
     pub fn open_ble_checked(address: &str, client: &str) -> Result<Self, WirelessOpenError> {
@@ -231,7 +248,11 @@ impl Link {
     }
 
     pub fn open_wifi(address: &str, client: &str) -> Result<Self, String> {
-        Self::open_wifi_checked(address, client).map_err(|error| error.to_string())
+        WirelessTarget::Wifi {
+            address: address.into(),
+            fallback: None,
+        }
+        .connect(client)
     }
 
     pub fn open_wifi_in(store: &Store, address: &str, client: &str) -> Result<Self, String> {
@@ -274,12 +295,13 @@ impl Link {
     ) -> Result<Self, WirelessOpenError> {
         let mut link = Self {
             stream,
+            reopen: None,
             reader: Reader::new(),
             next: 0,
             welcome: Welcome::default(),
             forward,
         };
-        let response = link.ask(
+        let response = link.request(
             Body::Hello(Hello {
                 version: VERSION,
                 caps: 0,
@@ -287,18 +309,7 @@ impl Link {
             }),
             Duration::from_secs(5),
         );
-        match response.map_err(|error| {
-            #[cfg(target_os = "linux")]
-            if matches!(link.stream, Transport::Ble(_))
-                && (error == "no answer from the device"
-                    || error == "the device closed the connection"
-                    || error.starts_with("send: ")
-                    || error.starts_with("receive: "))
-            {
-                return WirelessOpenError::Unreachable(error);
-            }
-            WirelessOpenError::Other(error)
-        })? {
+        match response? {
             Body::Welcome(welcome) => {
                 link.welcome = welcome;
                 Ok(link)
@@ -310,9 +321,16 @@ impl Link {
         }
     }
 
-    pub fn frame_timeout(&self) -> Duration {
+    pub fn is_ble(&self) -> bool {
         #[cfg(target_os = "linux")]
         if matches!(self.stream, Transport::Ble(_)) {
+            return true;
+        }
+        false
+    }
+
+    pub fn frame_timeout(&self) -> Duration {
+        if self.is_ble() {
             return Duration::from_secs(20);
         }
         Duration::from_secs(5)
@@ -323,30 +341,45 @@ impl Link {
     }
 
     pub fn send(&mut self, body: Body) -> Result<u32, String> {
+        self.send_checked(body).map_err(|e| e.to_string())
+    }
+
+    pub fn send_checked(&mut self, body: Body) -> Result<u32, WirelessOpenError> {
         self.next = self.next.wrapping_add(1).max(1);
         let bytes = Envelope::new(self.next, body)
             .to_wire()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| WirelessOpenError::Other(e.to_string()))?;
         if let Some(socket) = self.stream.tcp() {
             socket
                 .set_write_timeout(Some(Duration::from_secs(5)))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| WirelessOpenError::Other(e.to_string()))?;
         }
         self.stream
             .write_all(&bytes)
             .and_then(|()| self.stream.flush())
-            .map_err(|e| format!("send: {e}"))?;
+            .map_err(|e| wire_error("send", e))?;
         Ok(self.next)
     }
 
     pub fn receive(&mut self, timeout: Duration) -> Result<Option<Envelope>, String> {
+        self.receive_checked(timeout).map_err(|e| e.to_string())
+    }
+
+    pub fn receive_checked(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<Envelope>, WirelessOpenError> {
         self.read_wire(Instant::now() + timeout)
     }
 
-    fn read_wire(&mut self, deadline: Instant) -> Result<Option<Envelope>, String> {
+    fn read_wire(&mut self, deadline: Instant) -> Result<Option<Envelope>, WirelessOpenError> {
         let mut buf = [0u8; 65536];
         loop {
-            if let Some(message) = self.reader.next_message().map_err(|e| e.to_string())? {
+            if let Some(message) = self
+                .reader
+                .next_message()
+                .map_err(|e| WirelessOpenError::Other(e.to_string()))?
+            {
                 return Ok(Some(message));
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -356,14 +389,19 @@ impl Link {
             if let Some(socket) = self.stream.tcp() {
                 socket
                     .set_read_timeout(Some(left))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| WirelessOpenError::Other(e.to_string()))?;
             }
             #[cfg(target_os = "linux")]
             if let Transport::Ble(ble) = &self.stream {
-                ble.read_timeout(left).map_err(|e| e.to_string())?;
+                ble.read_timeout(left)
+                    .map_err(|e| WirelessOpenError::Other(e.to_string()))?;
             }
             match self.stream.read(&mut buf) {
-                Ok(0) => return Err("the device closed the connection".into()),
+                Ok(0) => {
+                    return Err(WirelessOpenError::Unreachable(
+                        "the device closed the connection".into(),
+                    ));
+                }
                 Ok(count) => self.reader.push(&buf[..count]),
                 Err(e)
                     if matches!(
@@ -374,20 +412,66 @@ impl Link {
                     return Ok(None);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(format!("receive: {e}")),
+                Err(e) => return Err(wire_error("receive", e)),
             }
         }
     }
 
-    pub fn ask(&mut self, body: Body, timeout: Duration) -> Result<Body, String> {
-        let id = self.send(body)?;
+    fn request(&mut self, body: Body, timeout: Duration) -> Result<Body, WirelessOpenError> {
+        let id = self.send_checked(body)?;
         let deadline = Instant::now() + timeout;
         while let Some(message) = self.read_wire(deadline)? {
             if message.id == id {
-                return message.body.ok_or_else(|| "empty reply".into());
+                return message
+                    .body
+                    .ok_or_else(|| WirelessOpenError::Other("empty reply".into()));
             }
         }
-        Err("no answer from the device".into())
+        Err(WirelessOpenError::Unreachable(
+            "no answer from the device".into(),
+        ))
+    }
+
+    pub fn ask(&mut self, body: Body, timeout: Duration) -> Result<Body, String> {
+        let retry = matches!(
+            body,
+            Body::StatePull(_)
+                | Body::TextPull(_)
+                | Body::AppsPull(_)
+                | Body::EnginesPull(_)
+                | Body::FramePull(FramePull { full: true })
+        )
+        .then(|| body.clone());
+        let error = match self.request(body, timeout) {
+            Err(WirelessOpenError::Unreachable(error)) => error,
+            result => return result.map_err(|e| e.to_string()),
+        };
+        let Some(reopen) = &self.reopen else {
+            return Err(error);
+        };
+        let failed_wifi = matches!(self.stream, Transport::Wifi(_));
+        self.stream = Transport::Closed;
+        let Some(body) = retry else {
+            return Err(format!(
+                "{error}. Outcome unknown, command was not replayed"
+            ));
+        };
+        let (mut next, state) = reopen(&self.welcome, failed_wifi)?;
+        next.reopen = self.reopen.take();
+        *self = next;
+        if matches!(body, Body::StatePull(_)) {
+            return Ok(state);
+        }
+        let timeout = if matches!(body, Body::FramePull(_)) {
+            self.frame_timeout()
+        } else {
+            timeout
+        };
+        let result = self.request(body, timeout);
+        if result.is_err() {
+            self.stream = Transport::Closed;
+        }
+        result.map_err(|e| e.to_string())
     }
 
     pub fn done(&mut self, body: Body, timeout: Duration) -> Result<(), String> {

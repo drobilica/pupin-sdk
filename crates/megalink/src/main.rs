@@ -1,6 +1,6 @@
 //! megalink: drive a pupinOS device from a PC over megaLink. MIT licensed.
 
-use megalink_client::{Link, describe};
+use megalink_client::{Link, WirelessTarget, describe};
 use megalink_proto::*;
 use pupin_engine::api::TextApi;
 use std::io::Read;
@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 
 /// How long a call that goes on after its reply, such as a Wi-Fi connect, is waited for.
 const PENDING_WAIT: Duration = Duration::from_secs(60);
-const USAGE: &str = "usage: megalink [-s SERIAL | --connect HOST:PORT | --wifi HOST:PORT | --ble MAC] STEP...
+const USAGE: &str = "usage: megalink [-s SERIAL | --connect HOST:PORT | --wifi HOST:PORT [--ble MAC] | --ble MAC] STEP...
        megalink --pair HOST:PORT [--name NAME]
 
+For automatic fallback, pass both --wifi and --ble for the same device.
 Use --ble with a bonded, enrolled Linux LE peer. Uses USB debugging by default. Use --connect for a local simulator and --wifi for a paired device.
 
 steps:
@@ -348,8 +349,7 @@ fn main() -> ExitCode {
     if [
         serial.is_some(),
         connect.is_some(),
-        wifi.is_some(),
-        ble.is_some(),
+        wifi.is_some() || ble.is_some(),
         pair.is_some(),
     ]
     .into_iter()
@@ -394,10 +394,9 @@ fn main() -> ExitCode {
         eprintln!("megalink: {e}");
         return ExitCode::from(2);
     }
-    let connection = if let Some(address) = ble {
-        Link::open_ble(&address, "megalink-cli")
-    } else if let Some(address) = wifi {
-        Link::open_wifi(&address, "megalink-cli")
+    let dual = wifi.is_some() && ble.is_some();
+    let connection = if let Some(target) = WirelessTarget::new(wifi, ble) {
+        target.connect("megalink-cli")
     } else {
         Link::open(serial, connect, "megalink-cli")
     };
@@ -408,6 +407,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let mut on_ble = link.is_ble();
+    if dual && on_ble {
+        eprintln!("megalink: Wi-Fi unavailable, using BLE");
+    }
     let keys = steps.iter().any(|s| {
         ["key:", "down:", "up:", "long:", "type:"]
             .iter()
@@ -415,11 +418,19 @@ fn main() -> ExitCode {
     });
     if keys && let Err(e) = step(&mut link, "wake") {
         eprintln!("megalink: wake: {e}");
+        return ExitCode::FAILURE;
     }
     for s in &steps {
         if let Err(e) = step(&mut link, s) {
-            eprintln!("megalink: {s}: {e}");
+            eprintln!("megalink: {}: {e}", s.split(':').next().unwrap_or_default());
             return ExitCode::FAILURE;
+        }
+        if dual && link.is_ble() != on_ble {
+            on_ble = link.is_ble();
+            eprintln!(
+                "megalink: resumed over {}",
+                if on_ble { "BLE" } else { "Wi-Fi" }
+            );
         }
     }
     ExitCode::SUCCESS
