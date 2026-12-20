@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 
 /// How long a call that goes on after its reply, such as a Wi-Fi connect, is waited for.
 const PENDING_WAIT: Duration = Duration::from_secs(60);
-const USAGE: &str = "usage: megalink [-s SERIAL | --connect HOST:PORT | --wifi HOST:PORT [--ble MAC] | --ble MAC] STEP...
+const USAGE: &str = "usage: megalink [--auto | -s SERIAL | --connect HOST:PORT | --wifi HOST:PORT [--ble MAC] | --ble MAC] STEP...
+       megalink --remember --wifi HOST:PORT --ble MAC
        megalink --pair HOST:PORT [--name NAME]
 
+Use --auto for the remembered device, BLE-assisted Wi-Fi wake and return.
 For automatic fallback, pass both --wifi and --ble for the same device.
 Use --ble with a bonded, enrolled Linux LE peer. Uses USB debugging by default. Use --connect for a local simulator and --wifi for a paired device.
 
@@ -322,8 +324,19 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
     let (mut serial, mut connect, mut wifi, mut pair, mut name) = (None, None, None, None, None);
     let mut ble = None;
+    let mut auto = false;
+    let mut remember = false;
     while let Some(a) = args.peek() {
         let destination = match a.as_str() {
+            "--auto" | "--remember" => {
+                if a == "--auto" {
+                    auto = true;
+                } else {
+                    remember = true;
+                }
+                args.next();
+                continue;
+            }
             "-s" => &mut serial,
             "--connect" => &mut connect,
             "--wifi" => &mut wifi,
@@ -351,6 +364,7 @@ fn main() -> ExitCode {
         connect.is_some(),
         wifi.is_some() || ble.is_some(),
         pair.is_some(),
+        auto,
     ]
     .into_iter()
     .filter(|set| *set)
@@ -360,6 +374,22 @@ fn main() -> ExitCode {
     {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
+    }
+    if remember {
+        let (Some(address), Some(peer), None) = (&wifi, &ble, args.next()) else {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        };
+        return match WirelessTarget::remember(address, peer) {
+            Ok(()) => {
+                println!("Device saved for --auto");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("megalink: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     if let Some(address) = pair {
         if args.next().is_some() {
@@ -394,6 +424,24 @@ fn main() -> ExitCode {
         eprintln!("megalink: {e}");
         return ExitCode::from(2);
     }
+    let mut restore = None;
+    if auto {
+        let (address, peer) = match WirelessTarget::saved() {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("megalink: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if !steps
+            .iter()
+            .any(|s| s.starts_with("call:wifi:") && s != "call:wifi:get")
+        {
+            restore = Some(address.clone());
+        }
+        wifi = Some(address);
+        ble = Some(peer);
+    }
     let dual = wifi.is_some() && ble.is_some();
     let connection = if let Some(target) = WirelessTarget::new(wifi, ble) {
         target.connect("megalink-cli")
@@ -420,10 +468,43 @@ fn main() -> ExitCode {
         eprintln!("megalink: wake: {e}");
         return ExitCode::FAILURE;
     }
+    let mut held = std::collections::HashSet::new();
+    if let Some(address) = &restore {
+        link.maintain_wifi(address, false);
+    }
     for s in &steps {
-        if let Err(e) = step(&mut link, s) {
+        let result = if let (Some(address), Some(delay), true) =
+            (&restore, s.strip_prefix("wait:"), held.is_empty())
+        {
+            ms(delay).map(|duration| {
+                let start = Instant::now();
+                while start.elapsed() < duration {
+                    let remaining = duration.saturating_sub(start.elapsed());
+                    if !link.is_ble() {
+                        std::thread::sleep(remaining);
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(100)));
+                    link.maintain_wifi(address, false);
+                }
+            })
+        } else {
+            step(&mut link, s)
+        };
+        if let Err(e) = result {
             eprintln!("megalink: {}: {e}", s.split(':').next().unwrap_or_default());
             return ExitCode::FAILURE;
+        }
+        if let Some(key) = s.strip_prefix("down:") {
+            held.insert(key);
+        }
+        if let Some(key) = s.strip_prefix("up:") {
+            held.remove(key);
+        }
+        if held.is_empty()
+            && let Some(address) = &restore
+        {
+            link.maintain_wifi(address, false);
         }
         if dual && link.is_ble() != on_ble {
             on_ble = link.is_ble();

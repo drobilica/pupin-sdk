@@ -197,3 +197,95 @@ fn stalled_wifi_feed_prioritizes_the_bond_even_when_wifi_can_handshake() {
     });
     assert_eq!(recovered.unwrap(), "primary");
 }
+
+#[test]
+fn wifi_return_requires_two_answers_from_the_same_grant() {
+    for complete in [false, true] {
+        let (link, server) = fixture(1, move |_, stream| {
+            state(stream);
+            if complete {
+                state(stream);
+            }
+        });
+        let previous = link.welcome().clone();
+        assert_eq!(
+            crate::automatic::verify_return(link, &previous, true).is_ok(),
+            complete
+        );
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn radio_wake_waits_for_a_read_and_only_changes_an_idle_off_radio() {
+    use prost::Message;
+    use pupin_engine::api::wifi;
+    for (radio, job, wake) in [
+        (true, wifi::Job::None, false),
+        (false, wifi::Job::TurningOff, false),
+        (false, wifi::Job::None, true),
+    ] {
+        let (mut link, server) = fixture(1, move |_, stream| {
+            for i in 0..if wake { 3 } else { 2 } {
+                let request = receive(stream);
+                let Some(Body::EngineCall(call)) = request.body else {
+                    panic!()
+                };
+                assert_eq!(call.engine, wifi::NAME);
+                let op = wifi::decode(&call.data).unwrap();
+                assert_eq!(call.control, i == 2);
+                if i == 2 {
+                    assert!(matches!(
+                        op,
+                        wifi::Op::SetRadio(wifi::SetRadio { on: true })
+                    ));
+                } else {
+                    assert!(matches!(op, wifi::Op::Get(_)));
+                }
+                let state = wifi::State {
+                    present: true,
+                    radio,
+                    job: if i == 0 { wifi::Job::Reading } else { job } as i32,
+                    ..Default::default()
+                };
+                reply(
+                    stream,
+                    request.id,
+                    Body::EngineReply(EngineReply {
+                        data: state.encode_to_vec(),
+                    }),
+                );
+            }
+        });
+        link.wake_radio().unwrap();
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn viewer_rejects_wifi_that_only_delivers_small_replies() {
+    let (link, server) = fixture(1, |_, stream| {
+        state(stream);
+        let second = receive(stream);
+        assert!(matches!(second.body, Some(Body::StatePull(_))));
+        reply(
+            stream,
+            second.id,
+            Body::State(State {
+                screen_on: true,
+                ..Default::default()
+            }),
+        );
+        let frame = receive(stream);
+        assert!(matches!(
+            frame.body,
+            Some(Body::FramePull(FramePull { full: true }))
+        ));
+    });
+    let previous = link.welcome().clone();
+    assert!(matches!(
+        crate::automatic::verify_return(link, &previous, true),
+        Err(WirelessOpenError::Unreachable(_))
+    ));
+    server.join().unwrap();
+}

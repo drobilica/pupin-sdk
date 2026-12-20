@@ -27,10 +27,11 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: megalink-viewer [-s SERIAL | --connect HOST:PORT | --wifi HOST:PORT [--ble MAC] | --ble MAC] [--photo PNG | --bare | --layout compact|handheld|rail|split|wide] [--ui-checkout PATH]";
+const USAGE: &str = "usage: megalink-viewer [--auto | -s SERIAL | --connect HOST:PORT | --wifi HOST:PORT [--ble MAC] | --ble MAC] [--photo PNG | --bare | --layout compact|handheld|rail|split|wide] [--ui-checkout PATH]";
 
 #[derive(Clone)]
 struct Options {
+    auto: bool,
     serial: Option<String>,
     address: Option<String>,
     wifi: Option<String>,
@@ -44,6 +45,7 @@ struct Options {
 impl Options {
     fn parse() -> Result<Option<Self>, String> {
         let mut options = Self {
+            auto: false,
             serial: None,
             address: None,
             wifi: None,
@@ -57,6 +59,7 @@ impl Options {
         let mut bare = false;
         while let Some(flag) = args.next() {
             match flag.as_str() {
+                "--auto" => options.auto = true,
                 "-s" => options.serial = Some(args.next().ok_or(USAGE)?),
                 "--connect" => options.address = Some(args.next().ok_or(USAGE)?),
                 "--ble" => options.ble = Some(args.next().ok_or(USAGE)?),
@@ -81,6 +84,7 @@ impl Options {
             }
         }
         if [
+            options.auto,
             options.serial.is_some(),
             options.address.is_some(),
             options.wifi.is_some() || options.ble.is_some(),
@@ -92,6 +96,11 @@ impl Options {
             || bare && options.photo.is_some()
         {
             return Err(USAGE.into());
+        }
+        if options.auto {
+            let (address, peer) = WirelessTarget::saved()?;
+            options.wifi = Some(address);
+            options.ble = Some(peer);
         }
         if options.address.as_ref().is_some_and(|addr| {
             !addr
@@ -229,19 +238,26 @@ fn session(
     latest: &Mutex<Latest>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
+    let restore = options.wifi.clone().filter(|_| options.auto);
     if let Some(target) = WirelessTarget::new(options.wifi, options.ble) {
         let mut previous = None;
         let mut failures = 0;
         let mut failed_wifi = false;
-        while let Some(link) = connect_wireless(&target, failed_wifi, latest, stop)? {
-            failed_wifi = !link.is_ble();
+        while let Some(mut link) = connect_wireless(&target, failed_wifi, latest, stop)? {
             if let Some(old) = &previous {
                 megalink_client::check_session(old, link.welcome())?;
             }
             previous = Some(link.welcome().clone());
-            for _ in commands.try_iter().take(128) {}
-            match read_frames(link, &commands, latest, stop, true) {
-                Ok(()) => break,
+            let result = loop {
+                for _ in commands.try_iter().take(128) {}
+                match read_frames(&mut link, &commands, latest, stop, true, restore.as_deref()) {
+                    Ok(true) => wait_for_feed(latest, FeedWait::Wifi)?,
+                    result => break result,
+                }
+            };
+            failed_wifi = !link.is_ble();
+            match result {
+                Ok(_) => break,
                 Err(FeedError::Protocol(message)) => return Err(message),
                 Err(FeedError::Transport(_)) if stop.load(Ordering::Relaxed) => break,
                 Err(FeedError::Transport(message)) => {
@@ -264,16 +280,19 @@ fn session(
         Body::Mirror(megalink_proto::Mirror { on: true }),
         Duration::from_secs(3),
     );
-    read_frames(link, &commands, latest, stop, false).map_err(FeedError::message)
+    read_frames(&mut link, &commands, latest, stop, false, None)
+        .map(|_| ())
+        .map_err(FeedError::message)
 }
 
 fn read_frames(
-    mut link: Link,
+    link: &mut Link,
     commands: &mpsc::Receiver<Key>,
     latest: &Mutex<Latest>,
     stop: &AtomicBool,
     wireless: bool,
-) -> Result<(), FeedError> {
+    restore: Option<&str>,
+) -> Result<bool, FeedError> {
     const TIMEOUT: Duration = Duration::from_secs(5);
     const STATE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -285,6 +304,7 @@ fn read_frames(
         shared.access = Some(access);
         shared.transport = wireless.then_some(if link.is_ble() { "BLE" } else { "Wi-Fi" });
     }
+    let mut held = HashSet::new();
     let mut decoder = Decoder::new();
     let mut screen_on = true;
     let mut first_frame = None;
@@ -295,6 +315,12 @@ fn read_frames(
     let mut state_failed = false;
 
     while !stop.load(Ordering::Relaxed) {
+        if held.is_empty()
+            && let Some(address) = restore
+            && link.maintain_wifi(address, true)
+        {
+            return Ok(true);
+        }
         let now = Instant::now();
         if first_frame.is_some_and(|deadline| now >= deadline) {
             return Err(FeedError::Transport("no screen frame received".into()));
@@ -330,17 +356,26 @@ fn read_frames(
         }
         for _ in 0..64 {
             if stop.load(Ordering::Relaxed) {
-                return Ok(());
+                return Ok(false);
             }
             match commands.try_recv() {
                 Ok(key) => {
                     if access != SessionAccess::View && (screen_on || key.action() == KeyAction::Up)
                     {
+                        match key.action() {
+                            KeyAction::Down => {
+                                held.insert(key.name.clone());
+                            }
+                            KeyAction::Up => {
+                                held.remove(&key.name);
+                            }
+                            _ => {}
+                        }
                         link.send_checked(Body::Key(key))?;
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                Err(mpsc::TryRecvError::Disconnected) => return Ok(false),
             }
         }
         let Some(message) = link.receive_checked(Duration::from_millis(16))? else {
@@ -406,7 +441,7 @@ fn read_frames(
         decoder = Decoder::new();
         wait_for_feed(latest, FeedWait::Display).map_err(FeedError::Protocol)?;
     }
-    Ok(())
+    Ok(false)
 }
 
 fn send(commands: &mpsc::SyncSender<Key>, key: &str, action: KeyAction) -> Result<(), String> {

@@ -80,10 +80,10 @@ fn live_frames_survive_a_missing_display_state_reply() {
         server_stop.store(true, Ordering::Relaxed);
         let _ = stream.read_to_end(&mut Vec::new());
     });
-    let link = Link::open(None, Some(address), "test-viewer").unwrap();
+    let mut link = Link::open(None, Some(address), "test-viewer").unwrap();
     let (_keys, commands) = mpsc::sync_channel(1);
     let latest = Mutex::new(Latest::default());
-    let result = read_frames(link, &commands, &latest, &stop, true);
+    let result = read_frames(&mut link, &commands, &latest, &stop, true, None);
     assert!(result.is_ok(), "{}", result.unwrap_err().message());
     server.join().unwrap();
     assert!(latest.into_inner().unwrap().revision > 1);

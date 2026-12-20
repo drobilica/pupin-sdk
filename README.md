@@ -53,6 +53,30 @@ megalink-viewer --wifi DEVICE_IP:7878
 Enter the eight-digit code shown on the CardputerZero. Select a paired device in Settings to
 revoke it. Wi-Fi sessions follow the device's screen and Wi-Fi idle settings.
 
+### Automatic connection on Linux
+
+After pairing Wi-Fi and enrolling BLE, save both addresses of the same
+device once. Both endpoints must answer with matching device labels,
+protocol versions and grants. This pairing of addresses is your choice.
+The device label alone cannot identify a board.
+
+```sh
+megalink --remember --wifi DEVICE_HOST:7878 --ble DEVICE_MAC
+megalink --auto access state
+megalink-viewer --auto
+```
+
+The private client store remembers one target and checks its Wi-Fi pin.
+In `--auto` mode a BLE control session can turn Wi-Fi on once, including
+after a manual radio shutdown. Use `--ble` alone to leave the radio off.
+The CLI skips automatic wake and return for explicit Wi-Fi engine commands
+other than `call:wifi:get`. While on BLE, the viewer and CLI check Wi-Fi
+in the background. They switch between operations after two successful
+state reads one second apart. With the display awake, the viewer also
+checks that it can decode a full frame over Wi-Fi before leaving BLE.
+Short commands can finish on BLE.
+No background service runs after exit.
+
 ### Wireless recovery
 
 On Linux, supply both addresses of the same device to enable BLE fallback.

@@ -109,6 +109,37 @@ impl Store {
         }
     }
 
+    pub fn save_target(&self, address: &str, ble: &str) -> io::Result<()> {
+        if [address, ble]
+            .iter()
+            .any(|s| s.is_empty() || s.len() > 512 || s.contains(char::is_whitespace))
+        {
+            return Err(io::Error::other("invalid wireless address"));
+        }
+        let pin = self
+            .pin(address)?
+            .ok_or_else(|| io::Error::other("pair Wi-Fi first"))?;
+        let record = format!("{} {address} {ble}\n", key_text(&pin));
+        self.replace("target", record.as_bytes())
+    }
+
+    pub fn target(&self) -> io::Result<(String, String)> {
+        let bytes = read_private(&self.0.join("target"), 1100)?.ok_or_else(|| {
+            io::Error::other("no saved device, use megalink --remember --wifi HOST:PORT --ble MAC")
+        })?;
+        let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+        let fields: Vec<_> = text.split_whitespace().collect();
+        let [key, address, ble] = fields.as_slice() else {
+            return Err(io::Error::other("invalid saved device"));
+        };
+        if !self.pin(address)?.is_some_and(|pin| key_text(&pin) == *key) {
+            return Err(io::Error::other(
+                "saved Wi-Fi pairing changed, verify both addresses before using --remember",
+            ));
+        }
+        Ok((address.to_string(), ble.to_string()))
+    }
+
     pub fn peers(&self) -> io::Result<Vec<Peer>> {
         let Some(bytes) = read_private(&self.0.join("peers"), 4096)? else {
             return Ok(Vec::new());
@@ -131,8 +162,12 @@ impl Store {
                 peer.name
             ));
         }
-        let temporary = temporary(&self.0, list.as_bytes())?;
-        let result = fs::rename(&temporary, self.0.join("peers"));
+        self.replace("peers", list.as_bytes())
+    }
+
+    fn replace(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let temporary = temporary(&self.0, bytes)?;
+        let result = fs::rename(&temporary, self.0.join(name));
         if result.is_err() {
             let _ = fs::remove_file(temporary);
         }
@@ -226,4 +261,20 @@ pub fn parse_peer(text: &str) -> io::Result<Peer> {
         name: name.into(),
         role,
     })
+}
+
+#[test]
+fn saved_target_requires_the_original_pin() {
+    let dir = std::env::temp_dir().join(format!("ml-target-{:016x}", OsRng.next_u64()));
+    let store = Store::open(dir.clone()).unwrap();
+    let address = "board.local:7878";
+    let ble = "00:11:22:33:44:55";
+    assert!(store.target().is_err());
+    assert!(store.save_target(address, ble).is_err());
+    store.save_pin(address, &[1; 32]).unwrap();
+    store.save_target(address, ble).unwrap();
+    assert_eq!(store.target().unwrap(), (address.into(), ble.into()));
+    fs::write(store.pin_path(address), [2; 32]).unwrap();
+    assert!(store.target().is_err());
+    fs::remove_dir_all(dir).unwrap();
 }

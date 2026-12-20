@@ -7,6 +7,8 @@ license = "MIT"
 description = "Shared megaLink client connection and framing"
 
 [dependencies]
+pupin-engine = { path = "../pupin-engine" }
+prost = { version = "0.14.6", default-features = false, features = ["derive", "std"] }
 megalink-secure = { path = "../megalink-secure" }
 megalink-proto = { path = "../megalink-proto" }
 

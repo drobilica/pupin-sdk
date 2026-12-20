@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 pub mod local;
 
+mod automatic;
 mod wireless;
 pub use wireless::{WirelessTarget, check_session};
 
@@ -21,6 +22,7 @@ const SOCKET: &str = "/run/megalink/megalink.sock";
 pub struct Link {
     stream: Transport,
     reopen: Option<Reopen>,
+    recovery: Option<automatic::Recovery>,
     reader: Reader,
     next: u32,
     welcome: Welcome,
@@ -296,6 +298,7 @@ impl Link {
         let mut link = Self {
             stream,
             reopen: None,
+            recovery: None,
             reader: Reader::new(),
             next: 0,
             welcome: Welcome::default(),
