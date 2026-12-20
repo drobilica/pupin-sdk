@@ -323,10 +323,13 @@ impl Link {
 
     pub fn is_ble(&self) -> bool {
         #[cfg(target_os = "linux")]
-        if matches!(self.stream, Transport::Ble(_)) {
-            return true;
+        {
+            matches!(self.stream, Transport::Ble(_))
         }
-        false
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     pub fn frame_timeout(&self) -> Duration {
