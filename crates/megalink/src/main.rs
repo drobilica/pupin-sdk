@@ -1,5 +1,6 @@
 //! megalink: drive a pupinOS device from a PC over megaLink. MIT licensed.
 
+mod backup;
 use megalink_client::{Link, WirelessTarget, describe};
 use megalink_proto::*;
 use pupin_engine::api::TextApi;
@@ -13,6 +14,7 @@ const PENDING_WAIT: Duration = Duration::from_secs(60);
 const USAGE: &str = "usage: megalink [--auto | -s SERIAL | --connect HOST:PORT | --wifi HOST:PORT [--ble MAC] | --ble MAC] STEP...
        megalink --remember --wifi HOST:PORT --ble MAC
        megalink --pair HOST:PORT [--name NAME]
+       megalink subghz-verify:DIR  check a local snapshot offline
 
 Use --auto for the remembered device, BLE-assisted Wi-Fi wake and return.
 For automatic fallback, pass both --wifi and --ble for the same device.
@@ -25,6 +27,9 @@ steps:
   long:NAME:MS      hold a key for MS milliseconds
   type:TEXT         tap each character of TEXT
   text              print the screen as text (apps built on pupin-gfx)
+  subghz-preview:DIR check a restore for conflicts without writing
+  subghz-restore:DIR add missing files, never replace
+  subghz-backup:DIR save and verify signals, remote maps and annotations in a new private folder
   shot:FILE.png     save the screen
   until:TEXT[:MS]   wait until the screen text contains TEXT (10 s by default)
   settle[:MS]       wait until the screen has been still for MS (50) milliseconds
@@ -97,6 +102,7 @@ fn check(s: &str) -> Result<(), String> {
                 .is_some_and(|(_, t)| t.parse::<u64>().is_ok()),
             "long:NAME:MS",
         ),
+        "subghz-restore" | "subghz-preview" | "subghz-backup" => need(!arg.is_empty(), "subghz-backup:DIR"),
         "shot" => need(!arg.is_empty(), "shot:FILE.png"),
         "until" => until_arg(arg).map(|_| ()),
         "settle" => need(arg.is_empty() || arg.parse::<u32>().is_ok(), "settle[:MS]"),
@@ -123,6 +129,8 @@ fn ms(s: &str) -> Result<Duration, String> {
 fn step(link: &mut Link, s: &str) -> Result<(), String> {
     let (cmd, arg) = s.split_once(':').map_or((s, ""), |(c, a)| (c, a));
     match cmd {
+        "subghz-restore" | "subghz-preview" => backup::restore(link,std::path::Path::new(arg),cmd=="subghz-preview"),
+        "subghz-backup" => backup::export(link, std::path::Path::new(arg)),
         "key" => link.key(arg, KeyAction::Tap),
         "down" => link.key(arg, KeyAction::Down),
         "up" => link.key(arg, KeyAction::Up),
@@ -263,6 +271,24 @@ fn step(link: &mut Link, s: &str) -> Result<(), String> {
                 }),
                 Duration::from_secs(5),
             )?;
+            if api.engine() == pupin_engine::api::subghz::NAME && data == api.parse("stop")? {
+                let snapshot = match link.ask(
+                    Body::EngineCall(EngineCall {
+                        engine: api.engine().into(),
+                        data: api.parse("get")?,
+                        control: false,
+                    }),
+                    Duration::from_secs(5),
+                )? {
+                    Body::EngineReply(r) => r.data,
+                    other => return Err(describe(&other)),
+                };
+                let Some(bound) = pupin_engine::api::subghz::stop_current(&snapshot)? else {
+                    println!("{}", api.reply(&snapshot));
+                    return Ok(());
+                };
+                data = bound;
+            }
             let reply = match link.ask(
                 Body::EngineCall(EngineCall {
                     engine: api.engine().into(),
@@ -322,6 +348,23 @@ fn step(link: &mut Link, s: &str) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
+    let standalone = args.len() == 1;
+    if let Some(dir) = args.peek().and_then(|s| s.strip_prefix("subghz-verify:")) {
+        if dir.is_empty() || !standalone {
+            eprintln!("usage: megalink subghz-verify:DIR");
+            return ExitCode::from(2);
+        }
+        return match backup::verify(std::path::Path::new(dir)) {
+            Ok(report) => {
+                println!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("Snapshot verification failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let (mut serial, mut connect, mut wifi, mut pair, mut name) = (None, None, None, None, None);
     let mut ble = None;
     let mut auto = false;

@@ -631,8 +631,8 @@ fn radio_files_rename_and_subghz_settings_have_text_forms() {
     assert_eq!(subghz::decode(&api.parse("set power -10").unwrap()), Some(Op::Set(Set { tx_power: Some(-10), ..Set::default() })));
     assert_eq!(subghz::decode(&api.parse("set raw on").unwrap()), Some(Op::Set(Set { keep_raw: Some(true), ..Set::default() })));
     assert!(api.parse("set raw maybe").is_err() && api.parse("set volume 3").is_err() && api.parse("set khz x").is_err());
-    let settings = Settings { region: "EU".into(), khz: 433_920, preset: "AM650".into(), tx_power: 10, keep_raw: false };
-    let idle = State { region: "EU".into(), settings: Some(settings), ..State::default() };
+    let settings = Settings { region: "EU".into(), khz: 433_920, preset: "AM650".into(), tx_power: 10, keep_raw: false, ..Default::default() };
+    let idle = State { region: "EU".into(), settings: Some(Box::new(settings)), ..State::default() };
     assert_eq!(api.reply(&subghz::reply(idle, None)), "idle, region EU\nsettings: 433.92 MHz AM650, +10 dBm, region EU, RAW not kept");
 }
 
@@ -808,5 +808,38 @@ fn a_device_only_call_is_refused_to_other_clients() {
     let mut client = Client::at(&path).unwrap();
     assert!(client.call("test", vec![], true, WAIT).is_ok());
     drop(client);
+    host.join().unwrap();
+}
+
+#[test]
+fn subghz_stop_targets_the_observed_job(){
+ use crate::api::subghz::{self as api,Op,Job,State};
+ let text=crate::api::text("subghz").unwrap();
+ let reply=api::reply(State{job:Job::Scanning as i32,job_id:97,..Default::default()},None);
+ assert_eq!(api::stop_current(&reply).unwrap().unwrap(),text.parse("stop 97").unwrap());
+ assert!(api::stop_current(&api::reply(State::default(),None)).unwrap().is_none());
+ assert!(api::stop_current(&[]).is_err());
+ assert!(text.parse("stop 0").is_err());
+ assert!(matches!(api::decode(&text.parse("set protocol nice-flo").unwrap()),Some(Op::Set(set)) if set.protocol.as_deref()==Some("Nice FLO")));
+ assert!(text.parse("set rssi -7").is_err());
+}
+
+#[test]
+fn subghz_clients_can_alternate_without_stealing_control_or_skipping_permissions() {
+    struct Radio(TestEngine);
+    impl Engine for Radio {
+        fn name(&self)-> &'static str {crate::api::subghz::NAME}
+        fn needs_control(&self,data:&[u8])->bool {self.0.needs_control(data)}
+        fn handle(&mut self,data:&[u8],now:Instant)->Result<Outcome,Refusal>{self.0.handle(data,now)}
+    }
+    let (path,host)=start("shared-radio",Setup::default(),Box::new(Radio(TestEngine::default())));
+    let mut a=Client::at(&path).unwrap();
+    let mut b=Client::at(&path).unwrap();
+    let engine=crate::api::subghz::NAME;
+    assert_eq!(value(&a.call(engine,set(1),true,WAIT).unwrap()),1);
+    assert_eq!(refused(b.call(engine,set(2),false,WAIT)),FailureCode::BadRequest);
+    assert_eq!(value(&b.call(engine,set(2),true,WAIT).unwrap()),2);
+    assert_eq!(value(&a.call(engine,set(3),true,WAIT).unwrap()),3);
+    drop((a,b));
     host.join().unwrap();
 }

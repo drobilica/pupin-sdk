@@ -12,6 +12,12 @@ pub mod subghz;
 pub mod test;
 pub mod wifi;
 
+/// Sub-GHz serializes commands and arbitrates the radio by job ID.
+/// Permission checks still apply to every request on both transports.
+pub fn shared_control(engine: &str) -> bool {
+    engine == subghz::NAME
+}
+
 /// The text form of an engine's API, for command lines and logs.
 pub trait TextApi {
     fn engine(&self) -> &'static str;

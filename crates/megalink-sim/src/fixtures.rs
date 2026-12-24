@@ -190,13 +190,14 @@ fn setup(host: &mut Host, dir: &Path) -> io::Result<()> {
                 sub::NAME,
                 sub::State {
                     region: "EU".into(),
-                    settings: Some(sub::Settings {
+                    settings: Some(Box::new(sub::Settings {
                         khz: 433_920,
                         preset: "AM650".into(),
                         region: "EU".into(),
                         tx_power: 10,
                         keep_raw: false,
-                    }),
+                        ..Default::default()
+                    })),
                     ..sub::State::default()
                 },
                 sub::needs_control,
@@ -675,7 +676,62 @@ fn subghz(state: &mut sub::State, call: &[u8]) -> Result<Outcome, Refusal> {
                 names("Sample signal")
             }
         }
-        Some(Op::Scan(r)) => {
+        Some(Op::Set(r)) => {
+            let settings = state.settings.get_or_insert_default();
+            if let Some(filter) = r.protocol {
+                settings.protocol = sub::filter_name(&filter).ok_or_else(unsupported)?.into();
+            }
+            if let Some(floor) = r.minimum_dbm {
+                settings.minimum_dbm = floor;
+            }
+            if let Some(keep) = r.keep_raw {
+                settings.keep_raw = keep;
+            }
+            if let Some(khz) = r.khz {
+                settings.khz = khz;
+            }
+            if let Some(preset) = r.preset {
+                settings.preset = preset;
+            }
+            if let Some(power) = r.tx_power {
+                settings.tx_power = power;
+            }
+            if let Some(region) = r.region {
+                state.region.clone_from(&region);
+                settings.region = region;
+            }
+        }
+        Some(Op::Scan(r)) if r.renew_job != 0 => {
+            if state.job() != sub::Job::Scanning || r.renew_job != state.job_id {
+                return Err(Refusal::bad_request("Scan ended"));
+            }
+        }
+        Some(Op::Scan(mut r)) => {
+            if state.job() != sub::Job::None {
+                return Err(Refusal::new(FailureCode::Busy, "Radio busy"));
+            }
+            if let Some(settings) = &state.settings {
+                if r.khz == 0 {
+                    r.khz = settings.khz;
+                }
+                if !r.fixed {
+                    if r.protocol.is_empty() {
+                        r.protocol.clone_from(&settings.protocol);
+                    }
+                    if r.minimum_dbm.is_none() && settings.minimum_dbm != 0 {
+                        r.minimum_dbm = Some(settings.minimum_dbm);
+                    }
+                }
+                r.keep_raw |= settings.keep_raw || r.protocol == "RAW";
+            }
+            r.group |= r.background && !r.ungrouped;
+            state.sweep = !r.fixed;
+            state.scan_stats = Some(Box::new(sub::ScanStats {
+                background: r.background,
+                group: r.group,
+                ..Default::default()
+            }));
+            state.active_scan = Some(Box::new(r.clone()));
             state.job = sub::Job::Scanning as i32;
             state.job_id += 1;
             state.khz = if r.khz == 0 { 433_920 } else { r.khz };
@@ -689,8 +745,14 @@ fn subghz(state: &mut sub::State, call: &[u8]) -> Result<Outcome, Refusal> {
                 count: 1,
                 ..sub::Heard::default()
             }];
+            if (!r.protocol.is_empty() && r.protocol != "Princeton")
+                || r.minimum_dbm.is_some_and(|v| v > -54)
+            {
+                state.heard.clear();
+            }
         }
         Some(Op::Stop(r)) if r.job_id == 0 || r.job_id == state.job_id => {
+            state.active_scan = None;
             state.job = sub::Job::None as i32
         }
         _ => return Err(unsupported()),
@@ -703,9 +765,11 @@ fn subghz(state: &mut sub::State, call: &[u8]) -> Result<Outcome, Refusal> {
 }
 
 fn subghz_done(state: &mut sub::State) -> Vec<Vec<u8>> {
-    if state.job() != sub::Job::Scanning {
+    if state.job() != sub::Job::Scanning || state.active_scan.as_ref().is_some_and(|s| s.background)
+    {
         return Vec::new();
     }
+    state.active_scan = None;
     state.job = sub::Job::None as i32;
     vec![
         sub::event(sub::Happened::State(state.clone())),

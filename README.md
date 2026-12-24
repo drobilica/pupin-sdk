@@ -36,6 +36,68 @@ Rust, static binaries. Pin a release tag:
 pupin-gfx = { git = "https://github.com/drobilica/pupin-sdk", tag = "v1.1.0" }
 ```
 
+### Sub-GHz transmit preview
+
+Use `megalink --auto "call:subghz:plan NAME"` with a saved signal name.
+This read-only command returns the default pulse count, repeats and planned
+duration, or the reason transmission is unavailable. It does not start a radio job.
+The motor confirmation flow is available from Saved signals on the Cardputer.
+
+## Private Sub-GHz backup
+
+Use a paired controller with read access and a fresh local directory name.
+
+```sh
+megalink --auto "subghz-backup:$HOME/cardputer-$(date +%Y%m%d-%H%M%S)"
+```
+
+The CLI copies the original signal files, remote maps and any favorites or
+notes. It checks every map reference and reads files back before writing
+`SUMMARY.txt`. If the radio library changes, repeat the command with a fresh
+directory. Incomplete folders are retained for recovery. The scan journal
+and device settings stay on the Cardputer. The files are plaintext.
+Use private storage outside your repositories.
+
+Run `megalink subghz-verify:DIR` on an exported directory at any time,
+including offline. It checks the local hashes, counts, file types and annotation
+links without connecting or writing. The manifest detects accidental changes.
+Anyone who can rewrite the directory can replace it. Use `subghz-preview:DIR`
+with the device to check restore compatibility.
+
+### Encrypted snapshots and desktop library
+
+Run from the SDK checkout with Python 3.10+, Python `cryptography` and the matching
+development CLI on PATH. Use `--ble MAC` for an enrolled peer or omit it for
+megaLink auto selection. A new vault asks twice for a passphrase of at least
+12 characters. Store it separately. There is no password recovery.
+
+```sh
+export PATH="$PWD/target/debug:$PATH"
+vault="$HOME/cardputer.vault"
+tools/subghz_vault.py backup "$vault"
+tools/subghz_vault.py watch "$vault" --interval 300
+tools/subghz_vault.py list "$vault"
+tools/subghz_vault.py verify "$vault"
+tools/subghz_vault.py view "$vault" --file "$HOME/remotes.html"
+tools/subghz_vault.py preview "$vault"
+tools/subghz_vault.py restore "$vault"
+```
+
+Watch runs until interrupted. It reads a full snapshot each interval and stores
+only changed objects, using scrypt and AES-GCM. The database reveals snapshot
+times and object sizes. Temporary plaintext lives in a private temporary directory.
+The HTML report is a separate unencrypted local file. Expand two entries to compare.
+`--snapshot ID` selects an older snapshot. `merge` writes a new snapshot with
+identical signals and identical annotations combined, preserving the source
+and updating its duplicate references in the new copy. It never deletes device files.
+`import --file DIR` accepts existing folders, including older backups without checksums.
+
+For new plaintext exports, use `megalink --auto subghz-preview:DIR` then
+`megalink --auto subghz-restore:DIR`. Both check SHA256SUMS. Only the vault
+authenticates the contents. Restore requires an idle, updated radio and control
+access. Conflicts stop preview. Each new entry is checked against the library
+revision and read back. If interrupted, rerun preview and restore.
+
 ## Developer kit
 
 Generate an app with `./tools/pupin-new NAME`. See the [developer kit](docs/developer-kit.md),

@@ -5,8 +5,22 @@ use super::files::{Answer, Put, Rename};
 use prost::{Enumeration, Message, Oneof};
 
 pub const NAME: &str = "subghz";
+mod buttons;
+pub use buttons::remote_button;
 /// The channel a scan listens around when the call gives none: 433.92 MHz.
 pub const SCAN_KHZ: u32 = 433_920;
+pub const FILTERS: [&str;5]=["","Princeton","CAME","Nice FLO","RAW"];
+pub const FLOORS: [i32;6]=[0,-95,-85,-75,-65,-55];
+
+pub fn filter_name(name:&str)->Option<&'static str>{
+    match name.to_ascii_lowercase().as_str(){
+        "all"=>Some(""),
+        "ev1527"=>Some("Princeton"),
+        "nice-flo"=>Some("Nice FLO"),
+        _=>FILTERS.iter().copied().find(|s|s.eq_ignore_ascii_case(name))
+    }
+}
+
 pub const SCAN_SECS: u32 = 30;
 pub const SCAN_MAX_SECS: u32 = 600;
 /// The most signals a scan lists; it goes on saving new ones past that.
@@ -22,7 +36,7 @@ const TEXT_SCAN_MAX_SECS: u32 = 50;
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Call {
-    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20")]
+    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26")]
     pub op: Option<Op>,
 }
 
@@ -68,6 +82,90 @@ pub enum Op {
     RenameRemote(Rename),
     #[prost(message, tag = "20")]
     PutRemote(Put),
+    #[prost(message, tag = "21")]
+    History(History),
+    #[prost(message, tag = "22")]
+    Annotate(Annotation),
+    #[prost(message, tag = "23")]
+    Restore(Restore),
+    #[prost(message, tag = "24")]
+    Layout(Layout),
+    #[prost(message, tag="25")]
+    Edit(Edit),
+    #[prost(message,tag="26")]
+    ReviewMotion(ReviewMotion),
+}
+
+#[derive(Clone,PartialEq,Message)]
+pub struct ReviewMotion{
+    #[prost(string,tag="1")]
+    pub name:String,
+    #[prost(uint64,tag="2")]
+    pub revision:u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Edit {
+    #[prost(message,optional,tag="1")]
+    pub assign:Option<Assign>,
+    #[prost(uint64,tag="2")]
+    pub revision:u64,
+    #[prost(uint64,tag="3")]
+    pub job:u64,
+    #[prost(uint64,tag="4")]
+    pub hit:u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Layout {
+    #[prost(string, tag="1")]
+    pub name:String,
+    #[prost(uint32, tag="2")]
+    pub expected:u32,
+    #[prost(uint32, tag="3")]
+    pub icon:u32,
+    #[prost(uint64, tag="4")]
+    pub revision:u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Restore {
+    #[prost(uint64, tag="1")]
+    pub revision: u64,
+    #[prost(string, tag="2")]
+    pub name: String,
+    #[prost(string, tag="3")]
+    pub text: String,
+    #[prost(bool, tag="4")]
+    pub remote: bool,
+    #[prost(message, optional, tag="5")]
+    pub annotation: Option<Annotation>,
+    #[prost(bool, tag="6")]
+    pub preview: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Annotation {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub note: String,
+    #[prost(bool, tag = "3")]
+    pub favorite: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct History {
+    #[prost(uint64, tag = "1")]
+    pub session: u64,
+    #[prost(uint32, tag = "2")]
+    pub offset: u32,
+    #[prost(string, tag = "3")]
+    pub name: String,
+    #[prost(bool, tag = "4")]
+    pub waveform: bool,
+    #[prost(bool, tag = "5")]
+    pub favorites: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -94,12 +192,31 @@ pub struct Scan {
     pub group: bool,
     #[prost(bool, tag = "7")]
     pub new_job: bool,
+    #[prost(bool, tag = "8")]
+    pub background: bool,
+    #[prost(sint32, optional, tag = "9")]
+    pub minimum_dbm: Option<i32>,
+    #[prost(string, tag = "10")]
+    pub protocol: String,
+    /// A renewal may only extend that existing job.
+    #[prost(uint64,tag="11")]
+    pub renew_job:u64,
+    /// Settings already resolved by an existing scan during a mode switch.
+    #[prost(bool,tag="12")]
+    pub resolved:bool,
+    /// Explicitly skip automatic remote creation during Scan & save.
+    #[prost(bool, tag = "13")]
+    pub ungrouped: bool,
 }
 
 /// Sends a saved signal `repeats` times (0: the protocol's own count; at most
 /// [`SEND_MAX_REPEATS`]).
 #[derive(Clone, PartialEq, Message)]
 pub struct Send {
+    #[prost(uint64,tag="7")]
+    pub motion_review:u64,
+    #[prost(uint64,tag="6")]
+    pub library_revision:u64,
     #[prost(string, tag = "1")]
     pub name: String,
     #[prost(uint32, tag = "2")]
@@ -130,6 +247,11 @@ pub struct Set {
     /// Scans keep signals nothing decodes, as RAW recordings.
     #[prost(bool, optional, tag = "5")]
     pub keep_raw: Option<bool>,
+    #[prost(string,optional,tag="6")]
+    pub protocol:Option<String>,
+    /// Zero resets the additional RSSI threshold.
+    #[prost(sint32,optional,tag="7")]
+    pub minimum_dbm:Option<i32>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -144,6 +266,10 @@ pub struct Settings {
     pub tx_power: i32,
     #[prost(bool, tag = "5")]
     pub keep_raw: bool,
+    #[prost(string,tag="6")]
+    pub protocol:String,
+    #[prost(sint32,tag="7")]
+    pub minimum_dbm:i32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -166,6 +292,8 @@ pub struct Record {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Scope {
+    #[prost(uint64,tag="3")]
+    pub renew_job: u64,
     #[prost(uint32, tag = "1")]
     pub khz: u32,
     #[prost(uint32, tag = "2")]
@@ -211,6 +339,9 @@ pub struct Recording {
     pub dbm: Option<i32>,
     #[prost(string, tag = "6")]
     pub preset: String,
+    /// Latest signed pulse durations in microseconds, at most 96.
+    #[prost(sint32, repeated, tag = "7")]
+    pub preview: Vec<i32>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -282,6 +413,24 @@ pub struct Signal {
     pub modified: String,
     #[prost(uint64, tag = "10")]
     pub bytes: u64,
+    #[prost(string,repeated,tag="11")]
+    pub related:Vec<String>,
+    #[prost(string,tag="12")]
+    pub analysis: String,
+    #[prost(message,optional,tag="13")]
+    pub tx_plan:Option<TxPlan>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct TxPlan {
+    #[prost(uint32,tag="1")]
+    pub pulses:u32,
+    #[prost(uint32,tag="2")]
+    pub repeats:u32,
+    #[prost(uint64,tag="3")]
+    pub duration_us:u64,
+    #[prost(bool,tag="4")]
+    pub motion:bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -325,6 +474,10 @@ pub struct Remote {
     pub name: String,
     #[prost(message, repeated, tag = "2")]
     pub slots: Vec<Slot>,
+    #[prost(uint32,tag="3")]
+    pub expected:u32,
+    #[prost(uint32,tag="4")]
+    pub icon:u32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -335,6 +488,11 @@ pub struct Slot {
     pub signal: String,
     #[prost(string, tag = "3")]
     pub label: String,
+    /// Display hint on detailed remote reads only. Empty on older hosts.
+    #[prost(string, tag = "4")]
+    pub protocol: String,
+    #[prost(bool, tag = "5")]
+    pub unavailable: bool,
 }
 
 /// Stops the active job.
@@ -411,12 +569,32 @@ pub struct Heard {
     /// Seconds from the start of this scan to the first reception.
     #[prost(uint64, tag = "11")]
     pub first_secs: u64,
+    #[prost(uint64, tag = "12")]
+    pub last_secs: u64,
+    #[prost(sint32, optional, tag = "13")]
+    pub weakest: Option<i32>,
+    #[prost(sint32, optional, tag = "14")]
+    pub strongest: Option<i32>,
+    #[prost(uint32, tag = "15")]
+    pub matching_frames: u32,
+    #[prost(string,tag="16")]
+    pub possible_family:String,
+    #[prost(uint32,tag="17")]
+    pub framed_count:u32,
+    #[prost(uint32,tag="18")]
+    pub expected_bits:u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Message)]
 pub struct ScanStats {
     #[prost(uint64, tag = "1")]
     pub elapsed_secs: u64,
+    #[prost(bool, tag = "8")]
+    pub background: bool,
+    #[prost(bool, tag = "9")]
+    pub group: bool,
+    #[prost(uint64, tag = "10")]
+    pub session: u64,
     #[prost(uint64, tag = "2")]
     pub bursts: u64,
     #[prost(uint64, tag = "3")]
@@ -460,8 +638,8 @@ pub struct State {
     /// Why the radio does not work, when it does not.
     #[prost(string, tag = "9")]
     pub problem: String,
-    #[prost(message, optional, tag = "10")]
-    pub settings: Option<Settings>,
+    #[prost(message, optional, boxed, tag = "10")]
+    pub settings: Option<Box<Settings>>,
     #[prost(message, optional, tag = "11")]
     pub recorded: Option<Recording>,
     #[prost(message, optional, tag = "12")]
@@ -474,6 +652,11 @@ pub struct State {
     pub job_id: u64,
     #[prost(message, optional, boxed, tag = "16")]
     pub scan_stats: Option<Box<ScanStats>>,
+    /// Active scan options, distinct from the defaults for the next scan.
+    #[prost(message,optional,boxed,tag="17")]
+    pub active_scan:Option<Box<Scan>>,
+    #[prost(uint64,tag="18")]
+    pub library_revision:u64,
 }
 
 /// Every reply: the state, and what a `List` or `Show` answers.
@@ -489,6 +672,8 @@ pub struct Reply {
     pub remote: Option<Remote>,
     #[prost(message, repeated, tag = "7")]
     pub protocols: Vec<Protocol>,
+    #[prost(message, optional, tag = "8")]
+    pub annotation: Option<Annotation>,
 }
 
 /// A job finished; an empty `error` is success. `summary` says what it did.
@@ -534,11 +719,15 @@ pub fn decode(call: &[u8]) -> Option<Op> {
 }
 
 pub fn needs_control(call: &[u8]) -> bool {
-    !matches!(decode(call), Some(Op::Get(_) | Op::List(_) | Op::Show(_) | Op::Protocols(_)))
+    !matches!(decode(call), Some(Op::Get(_) | Op::History(_) | Op::List(_) | Op::Show(_) | Op::Protocols(_)))
 }
 
 pub fn event(happened: Happened) -> Vec<u8> {
     Event { happened: Some(happened) }.encode_to_vec()
+}
+
+pub fn decode_reply(data: &[u8]) -> Option<Reply> {
+    Reply::decode(data).ok()
 }
 
 pub fn reply(state: State, answer: Option<Answer>) -> Vec<u8> {
@@ -555,6 +744,7 @@ pub fn mhz(khz: u32) -> String {
 
 pub fn describe_heard(h: &Heard) -> String {
     let mut words = vec![h.proto.clone(), h.key.clone(), mhz(h.khz), h.preset.clone()];
+    if !h.possible_family.is_empty(){words.push(format!("possible {} ({} bits, {} complete frames, receive only)",h.possible_family,h.expected_bits,h.framed_count));}
     words.extend(h.dbm.map(|d| format!("{d} dBm")));
     if h.count > 1 {
         words.push(format!("×{}", h.count));
@@ -573,23 +763,29 @@ fn set(what: &str, value: &str) -> Result<Set, String> {
         "khz" => set.khz = Some(value.parse().map_err(|_| format!("not kHz: {value}"))?),
         "preset" => set.preset = Some(value.to_uppercase()),
         "power" => set.tx_power = Some(value.parse().map_err(|_| format!("not dBm: {value}"))?),
+        "protocol" => set.protocol=Some(filter_name(value).ok_or("expected all, Princeton, EV1527, CAME, Nice-FLO or RAW")?.into()),
+        "rssi" => set.minimum_dbm=Some(if value=="auto"{0}else{value.parse::<i32>().ok().filter(|v|FLOORS.contains(v)).ok_or("expected auto or -95/-85/-75/-65/-55")?}),
         "raw" => set.keep_raw = Some(match value {
             "on" => true,
             "off" => false,
             _ => return Err(format!("raw on or off, not {value}")),
         }),
-        _ => return Err(format!("set region, khz, preset, power or raw, not {what}")),
+        _ => return Err(format!("set region, khz, preset, power, protocol, rssi or raw, not {what}")),
     }
     Ok(set)
 }
 
 pub fn describe_settings(s: &Settings) -> String {
-    format!("{} {}, {:+} dBm, region {}, RAW {}", mhz(s.khz), s.preset, s.tx_power, s.region, if s.keep_raw { "kept" } else { "not kept" })
+    let mut text=format!("{} {}, {:+} dBm, region {}, RAW {}", mhz(s.khz), s.preset, s.tx_power, s.region, if s.keep_raw { "kept" } else { "not kept" });
+    if !s.protocol.is_empty(){text+=&format!(", {}",s.protocol);}
+    if s.minimum_dbm!=0{text+=&format!(", minimum {} dBm",s.minimum_dbm);}
+    text
 }
 
 fn describe(s: &State) -> String {
     let mut lines = vec![match s.job() {
         Job::None => format!("idle, region {}", s.region),
+        Job::Scanning if s.scan_stats.as_ref().is_some_and(|x|x.background) => format!("scanning {} {} in background, {} heard",mhz(s.khz),s.preset,s.heard.len()),
         Job::Scanning => format!(
             "scanning {} {}{}, {} s left, {} heard",
             mhz(s.khz),
@@ -604,6 +800,12 @@ fn describe(s: &State) -> String {
         Job::Finding => format!("finding frequency at {}", mhz(s.khz)),
         Job::Listening => format!("listening for sensors at {}", mhz(s.khz)),
     }];
+    if s.job()!=Job::None && s.job_id!=0 {lines.push(format!("job {}",s.job_id));}
+    if let Some(scan)=&s.active_scan{
+        let protocol=if scan.protocol.is_empty(){"all"}else{&scan.protocol};
+        let floor=scan.minimum_dbm.map_or("auto".into(),|v|format!("{v} dBm"));
+        lines.push(format!("active: {protocol}, minimum {floor}, RAW {}, group {}",scan.keep_raw,scan.group));
+    }
     lines.extend(s.heard.iter().map(|h| format!("  {}", describe_heard(h))));
     if let Some(recorded) = &s.recorded {
         lines.push(format!("recording {}: {} pulses", recorded.id, recorded.pulses));
@@ -631,10 +833,12 @@ fn scan(words: &[&str]) -> Result<Scan, String> {
     let mut numbers = Vec::new();
     for w in words {
         match *w {
+            "background" => scan.background = true,
             "fixed" => scan.fixed = true,
             "raw" => scan.keep_raw = true,
             "manual" => scan.manual = true,
             "group" => scan.group = true,
+            "ungrouped" => scan.ungrouped = true,
             n => numbers.push(n),
         }
     }
@@ -642,9 +846,19 @@ fn scan(words: &[&str]) -> Result<Scan, String> {
         [] => {}
         [secs] => scan.secs = number(secs, TEXT_SCAN_MAX_SECS, "seconds")?,
         [secs, khz] => (scan.secs, scan.khz) = (number(secs, TEXT_SCAN_MAX_SECS, "seconds")?, number(khz, 1_000_000, "kHz")?),
-        _ => return Err("scan [SECS] [KHZ] [fixed] [raw] [manual] [group]".into()),
+        _ => return Err("scan [SECS] [KHZ] [fixed] [raw] [manual] [group|ungrouped]".into()),
     }
+    if scan.group && scan.ungrouped { return Err("choose group or ungrouped".into()); }
+    scan.group |= scan.background && !scan.ungrouped;
     Ok(scan)
+}
+
+/// Bind an interactive Stop to the job reported by the engine on this connection.
+pub fn stop_current(snapshot:&[u8])->Result<Option<Vec<u8>>,String>{
+    let s=Reply::decode(snapshot).ok().and_then(|r|r.state).ok_or("missing radio state")?;
+    if s.job()==Job::None{return Ok(None)}
+    if s.job_id==0{return Err("radio has no job ID".into())}
+    Ok(Some(call(Op::Stop(Stop{job_id:s.job_id}))))
 }
 
 pub struct Text;
@@ -658,12 +872,15 @@ impl super::TextApi for Text {
         let w = super::words(text)?;
         let w: Vec<&str> = w.iter().map(String::as_str).collect();
         let op = match w.as_slice() {
+            ["history"] => Op::History(History::default()),
+            ["history", id] => Op::History(History {session: id.parse().map_err(|_| "expected session number")?, ..Default::default()}),
             ["get"] => Op::Get(Get {}),
             ["scan", rest @ ..] => Op::Scan(scan(rest)?),
             ["send", name] => Op::Send(Send { name: (*name).into(), ..Send::default() }),
             ["send", name, "hold"] => Op::Send(Send { name: (*name).into(), hold: true, ..Send::default() }),
             ["send", name, n] => Op::Send(Send { name: name.to_string(), repeats: number(n, SEND_MAX_REPEATS, "repeats")?, ..Send::default() }),
             ["stop"] => Op::Stop(Stop::default()),
+            ["stop",id] => Op::Stop(Stop{job_id:id.parse().ok().filter(|i|*i!=0).ok_or("expected nonzero job ID")?}),
             ["list"] => Op::List(List::default()),
             ["list", "remotes"] => Op::List(List { remotes: true }),
             ["show-remote", name] => Op::Show(Show { name: (*name).into(), remotes: true, details_only: false }),
@@ -694,8 +911,9 @@ impl super::TextApi for Text {
             ["protocols"] => Op::Protocols(Protocols {}),
             ["add", protocol, key, khz, name] => Op::Add(Add { protocol: (*protocol).into(), key: (*key).into(), khz: number(khz, 1_000_000, "kHz")?, name: (*name).into() }),
             ["assign", remote, slot, signal] | ["assign", remote, slot, signal, _] => Op::Assign(Assign {
-                remote: (*remote).into(), slot: number(slot, 5, "slot")?.checked_sub(1).ok_or("slot must be 1 to 5")?, signal: (*signal).into(), label: w.get(4).copied().unwrap_or("").into(),
+                remote: (*remote).into(), slot: number(slot, u32::MAX, "slot")?.checked_sub(1).ok_or("slot must be positive")?, signal: (*signal).into(), label: w.get(4).copied().unwrap_or("").into(),
             }),
+            ["plan", name] => Op::Show(Show {name:(*name).into(),details_only:true,..Default::default()}),
             ["show", name] => Op::Show(Show { name: (*name).into(), ..Show::default() }),
             ["delete", name] => Op::Delete(Delete { name: (*name).into(), ..Delete::default() }),
             ["rename", name, to] => Op::Rename(Rename { name: name.to_string(), to: to.to_string() }),
@@ -720,6 +938,14 @@ impl super::TextApi for Text {
 
     fn reply(&self, data: &[u8]) -> String {
         let Ok(r) = Reply::decode(data) else { return "undecodable reply".into() };
+        if let Some(s)=r.signal{
+            let title=format!("{} · {} · {}",s.protocol,mhz(s.khz),s.preset);
+            return match s.tx_plan {
+                Some(p)=>format!("{title}\nPlanned burst: {} pulses x {}, {} us{}",p.pulses,p.repeats,p.duration_us,if p.motion{" · motor confirmation required"}else{""}),
+                None if !s.problem.is_empty()=>format!("{title}\n{}",s.problem),
+                None=>format!("{title}\nPreview unavailable on this radio version"),
+            }
+        }
         if !r.protocols.is_empty() {
             return r.protocols.iter().map(|p| format!("{} {} bits", p.name, p.bits)).collect::<Vec<_>>().join("\n");
         }
@@ -753,13 +979,13 @@ impl super::TextApi for Text {
     }
 
     fn usage(&self) -> &'static str {
-        "get | scan [SECS] [KHZ] [fixed] [raw] [manual] [group] | send NAME [REPEATS|hold] | save ID [NAME] | record|spectrum|find [SECS] [KHZ] | listen weather|tires [SECS] [KHZ] [fsk|slow|ook] | protocols | add PROTO KEY KHZ NAME | assign REMOTE SLOT SIGNAL [LABEL] | stop | list | show NAME | delete NAME | rename NAME TO | put NAME [replace] < FILE | set region EU|US | set khz KHZ | set preset NAME | set power DBM | set raw on|off"
+        "get | history [ID] | scan [background] [SECS] [KHZ] [fixed] [raw] [manual] [group|ungrouped] | send NAME [REPEATS|hold] | save ID [NAME] | record|spectrum|find [SECS] [KHZ] | listen weather|tires [SECS] [KHZ] [fsk|slow|ook] | protocols | add PROTO KEY KHZ NAME | assign REMOTE SLOT SIGNAL [LABEL] | stop [JOB_ID] | list | plan NAME | show NAME | delete NAME | rename NAME TO | put NAME [replace] < FILE | set region EU|US | set khz KHZ | set preset NAME | set power DBM | set raw on|off | set protocol NAME | set rssi auto|DBM"
     }
 }
 
 fn job_of(op: Option<Op>) -> Option<Job> {
     match op {
-        Some(Op::Scan(_)) => Some(Job::Scanning),
+        Some(Op::Scan(scan)) if !scan.background => Some(Job::Scanning),
         Some(Op::Send(_)) => Some(Job::Sending),
         Some(Op::Record(_)) => Some(Job::Recording),
         Some(Op::Spectrum(_)) => Some(Job::Spectrum),
@@ -771,6 +997,7 @@ fn job_of(op: Option<Op>) -> Option<Job> {
 
 fn text_scope(words: &[&str]) -> Result<Scope, String> {
     Ok(Scope {
+        renew_job:0,
         secs: words.first().map(|s| number(s, TEXT_SCAN_MAX_SECS, "seconds")).transpose()?.unwrap_or(0),
         khz: words.get(1).map(|s| number(s, 1_000_000, "kHz")).transpose()?.unwrap_or(0),
     })

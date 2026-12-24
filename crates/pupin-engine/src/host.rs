@@ -346,7 +346,7 @@ impl Host {
         if self.served[served].engine.needs_control(data) && !control {
             return failure(FailureCode::BadRequest, "this call needs control: set the control flag");
         }
-        if control && !self.take_control(conn, now) {
+        if control && !crate::api::shared_control(self.served[served].engine.name()) && !self.take_control(conn, now) {
             return failure(FailureCode::Busy, "another client controls this engine");
         }
         match self.served[served].engine.handle(data, now) {

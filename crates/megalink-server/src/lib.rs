@@ -414,8 +414,8 @@ impl<S: Screen, K: Keyboard> Server<S, K> {
                 | Body::AppStart(_)
                 | Body::AppStop(_)
                 | Body::Mirror(Mirror { on: true })
-                | Body::EngineCall(EngineCall { control: true, .. })
-        );
+        ) || matches!(&body, Body::EngineCall(EngineCall { control: true, engine, .. })
+            if !pupin_engine::api::shared_control(engine));
         if controls && !self.take_control(token, now) {
             if let Some(c) = self.client(token) {
                 c.send(id, failure(FailureCode::Busy, "another client has control"));
@@ -1087,6 +1087,46 @@ mod control_tests {
         fn set(&mut self, _: u16, _: bool) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn shared_radio_calls_respect_grants_without_taking_the_keyboard() -> io::Result<()> {
+        use std::io::Read;
+        let addr = SocketAddr::from_abstract_name(format!("shared-radio-{}", std::process::id()))?;
+        let listener = UnixListener::bind_addr(&addr)?;
+        listener.set_nonblocking(true)?;
+        let _first = UnixStream::connect_addr(&addr)?;
+        let mut second = UnixStream::connect_addr(&addr)?;
+        second.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut server = Server::new(Device, Device, addr, Path::new("/no-such-radio-dir"), String::new());
+        server.listen(listener);
+        let now = Instant::now();
+        server.accept(0,now);
+        for c in &mut server.clients {
+            c.hello=true;
+            c.access=Access::Control;
+        }
+        assert!(server.take_control(1,now));
+        for (access,name,want) in [
+            (Access::View,"subghz",FailureCode::Unsupported),
+            (Access::Control,"wifi",FailureCode::Busy),
+            (Access::Control,"subghz",FailureCode::NotFound),
+        ] {
+            server.clients[1].access=access;
+            let request=Body::EngineCall(EngineCall {engine:name.into(),control:true,data:Vec::new()});
+            server.request(2,Envelope::new(1,request),now);
+            let mut reader=Reader::new();
+            let mut buf=[0u8;512];
+            let received=loop {
+                let n=second.read(&mut buf)?;
+                assert_ne!(n,0);
+                reader.push(&buf[..n]);
+                if let Some(env)=reader.next_message().unwrap(){break env;}
+            };
+            assert!(matches!(received.body,Some(Body::Failure(f)) if f.code()==want));
+            assert_eq!(server.controller,Some((1,now)));
+        }
+        Ok(())
     }
 
     #[test]
