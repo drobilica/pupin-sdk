@@ -277,6 +277,11 @@ pub struct Signal {
     pub sendable: bool,
     #[prost(string, tag = "8")]
     pub problem: String,
+    /// Last file modification in the device's local time, if available.
+    #[prost(string, tag = "9")]
+    pub modified: String,
+    #[prost(uint64, tag = "10")]
+    pub bytes: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -403,6 +408,29 @@ pub struct Heard {
     pub id: u64,
     #[prost(string, tag = "10")]
     pub remote: String,
+    /// Seconds from the start of this scan to the first reception.
+    #[prost(uint64, tag = "11")]
+    pub first_secs: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Message)]
+pub struct ScanStats {
+    #[prost(uint64, tag = "1")]
+    pub elapsed_secs: u64,
+    #[prost(uint64, tag = "2")]
+    pub bursts: u64,
+    #[prost(uint64, tag = "3")]
+    pub weak: u64,
+    #[prost(uint64, tag = "4")]
+    pub unknown: u64,
+    /// Files created by this scan, including entries beyond HEARD_MAX.
+    #[prost(uint64, tag = "5")]
+    pub saved: u64,
+    #[prost(uint64, tag = "6")]
+    pub known: u64,
+    /// Current receiver sample, independent of each signal's capture strength.
+    #[prost(sint32, optional, tag = "7")]
+    pub rssi: Option<i32>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -444,6 +472,8 @@ pub struct State {
     pub sensors: Vec<Sensor>,
     #[prost(uint64, tag = "15")]
     pub job_id: u64,
+    #[prost(message, optional, boxed, tag = "16")]
+    pub scan_stats: Option<Box<ScanStats>>,
 }
 
 /// Every reply: the state, and what a `List` or `Show` answers.
