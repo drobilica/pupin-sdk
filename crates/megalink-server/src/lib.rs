@@ -1068,3 +1068,50 @@ fn read_into(stream: &mut (impl Read + ?Sized), reader: &mut Reader, dead: &mut 
         }
     }
 }
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::UnixListener;
+
+    struct Device;
+
+    impl Screen for Device {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Keyboard for Device {
+        fn set(&mut self, _: u16, _: bool) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn another_controller_can_take_over_after_idle_or_disconnect() -> io::Result<()> {
+        let addr = SocketAddr::from_abstract_name(format!("handoff-{}", std::process::id()))?;
+        let listener = UnixListener::bind_addr(&addr)?;
+        listener.set_nonblocking(true)?;
+        let _first = UnixStream::connect_addr(&addr)?;
+        let _second = UnixStream::connect_addr(&addr)?;
+        let mut server = Server::new(Device, Device, addr, Path::new("/dev/null"), String::new());
+        server.listen(listener);
+        let start = Instant::now();
+        server.accept(0, start);
+        assert_eq!(server.clients.len(), 2);
+        for client in &mut server.clients {
+            client.access = Access::Control;
+        }
+        assert!(server.take_control(1, start));
+        assert!(!server.take_control(2, start + Duration::from_secs(29)));
+        let later = start + Duration::from_secs(30);
+        assert!(server.take_control(2, later));
+        assert!(!server.take_control(1, later));
+        let second = server.clients.pop().unwrap();
+        server.drop_client(second);
+        assert!(server.take_control(1, later));
+        Ok(())
+    }
+}

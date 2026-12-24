@@ -16,8 +16,10 @@ tools that talk to a device. Everything here is MIT licensed, so anything can bu
 
 On a Cardputer with BLE advertising and an authenticated LE bond to the PC,
 grant the PC access with `sudo /usr/lib/pupinos/megalinkctl ble-view PC_MAC`
-or `ble-control PC_MAC`. This replaces any previous BLE grant. Revoke it
-with `ble-disable` before unpairing. Wi-Fi wake enrollment is separate.
+or `ble-control PC_MAC`. With a helper that lists `ble-revoke`, repeat for
+each bonded public address. Older helpers replace the entire list. Use
+`ble-status` to list grants, `ble-revoke PC_MAC` before unpairing one peer,
+and `ble-disable` to clear all grants. Wi-Fi wake enrollment is separate.
 
 Use `megalink --ble DEVICE_MAC access state` or
 `megalink-viewer --ble DEVICE_MAC` with the Cardputer's public Bluetooth

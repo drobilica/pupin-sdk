@@ -137,12 +137,12 @@ fn socket(psm: u16) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
-pub struct Listener {
+pub struct Listener<T = ()> {
     socket: UnixStream,
-    peer: [u8; 6],
+    peers: std::collections::BTreeMap<[u8; 6], T>,
 }
 
-impl AsRawFd for Listener {
+impl<T> AsRawFd for Listener<T> {
     fn as_raw_fd(&self) -> RawFd {
         self.socket.as_raw_fd()
     }
@@ -150,14 +150,42 @@ impl AsRawFd for Listener {
 
 impl Listener {
     pub fn bind(peer: &str) -> io::Result<Self> {
-        let peer = parse(peer)?;
-        let socket = socket(PSM)?;
-        // SAFETY: the listening socket is live throughout the call.
-        check(unsafe { libc::listen(socket.as_raw_fd(), 4) })?;
-        Ok(Self { socket, peer })
+        Self::bind_peers([(peer, ())])
     }
 
     pub fn accept(&self) -> io::Result<Channel> {
+        self.accept_peer().map(|(channel, _)| channel)
+    }
+}
+
+fn peer_map<'a, T>(
+    entries: impl IntoIterator<Item = (&'a str, T)>,
+) -> io::Result<std::collections::BTreeMap<[u8; 6], T>> {
+    let mut peers = std::collections::BTreeMap::new();
+    for (peer, value) in entries {
+        if peers.insert(parse(peer)?, value).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "duplicate BLE peer",
+            ));
+        }
+    }
+    if peers.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "no BLE peers"));
+    }
+    Ok(peers)
+}
+
+impl<T> Listener<T> {
+    pub fn bind_peers<'a>(entries: impl IntoIterator<Item = (&'a str, T)>) -> io::Result<Self> {
+        let peers = peer_map(entries)?;
+        let socket = socket(PSM)?;
+        // SAFETY: the listening socket is live throughout the call.
+        check(unsafe { libc::listen(socket.as_raw_fd(), 4) })?;
+        Ok(Self { socket, peers })
+    }
+
+    pub fn accept_peer(&self) -> io::Result<(Channel, &T)> {
         let mut addr = Address::default();
         let mut len = size_of::<Address>() as libc::socklen_t;
         // SAFETY: addr and len describe a writable sockaddr_l2.
@@ -175,11 +203,14 @@ impl Listener {
         if len as usize != size_of::<Address>()
             || addr.family != libc::AF_BLUETOOTH as u16
             || addr.kind != LE_PUBLIC
-            || addr.mac != self.peer
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Channel::established(stream)
+        let grant = self
+            .peers
+            .get(&addr.mac)
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        Ok((Channel::established(stream)?, grant))
     }
 }
 
@@ -313,6 +344,19 @@ mod tests {
         assert!(!authenticated([3, 16]));
         assert!(!authenticated([4, 15]));
         assert!(authenticated([4, 16]));
+    }
+
+    #[test]
+    fn permissions_follow_the_exact_peer() {
+        let a = "AA:BB:CC:DD:EE:FF";
+        let b = "11:22:33:44:55:66";
+        let peers = peer_map([(a, "view"), (b, "control")]).unwrap();
+        assert_eq!(peers[&parse(a).unwrap()], "view");
+        assert_eq!(peers[&parse(b).unwrap()], "control");
+        assert!(!peers.contains_key(&parse("11:22:33:44:55:67").unwrap()));
+        assert!(peer_map([(a, 0), ("aa:bb:cc:dd:ee:ff", 1)]).is_err());
+        assert!(peer_map([(a, 0), ("invalid", 1)]).is_err());
+        assert!(peer_map::<()>([]).is_err());
     }
 
     #[test]

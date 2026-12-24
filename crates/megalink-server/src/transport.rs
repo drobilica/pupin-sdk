@@ -145,18 +145,20 @@ fn local_token(stream: &mut TcpStream, expected: &[u8; 32]) -> bool {
 }
 
 pub struct Ble {
-    listener: megalink_ble::Listener,
-    access: Access,
+    listener: megalink_ble::Listener<Access>,
 }
 
 impl Ble {
     pub fn bind(peer: &str, access: Access) -> io::Result<Self> {
-        if access == Access::Local {
+        Self::bind_peers(&[(peer, access)])
+    }
+
+    pub fn bind_peers(grants: &[(&str, Access)]) -> io::Result<Self> {
+        if grants.iter().any(|(_, access)| *access == Access::Local) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         Ok(Self {
-            listener: megalink_ble::Listener::bind(peer)?,
-            access,
+            listener: megalink_ble::Listener::bind_peers(grants.iter().copied())?,
         })
     }
 }
@@ -169,9 +171,10 @@ impl AsRawFd for Ble {
 
 impl Listener for Ble {
     fn accept(&self) -> io::Result<Option<Accepted>> {
+        let (stream, &access) = self.listener.accept_peer()?;
         Ok(Some(Accepted {
-            stream: Box::new(self.listener.accept()?),
-            access: self.access,
+            stream: Box::new(stream),
+            access,
             enabled: None,
         }))
     }
