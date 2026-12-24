@@ -62,6 +62,31 @@ class Updates(unittest.TestCase):
             with self.assertRaises(ValueError):
                 update.latest()
 
+    def test_owner_payload(self):
+        old = f'a = {{ git = "{update.SDK}", tag = "v1.0.0" }}'
+        old_lock = lock(source=f'git+{update.SDK}?tag=v1.0.0#old')
+        new_lock = old_lock.replace('1.0.0', '1.1.0').replace('#old', '#new')
+        files = {'Cargo.lock': (old_lock, new_lock),
+                 'crates/pupinui/Cargo.toml': (old, old.replace('1.0.0', '1.1.0'))}
+        with patch.object(update, 'latest', return_value=('v1.1.0', 'new')):
+            merge.validate(files, 'sdk-sync/v1.1.0')
+            with self.assertRaises(ValueError):
+                merge.validate(files, 'sdk-sync/v1.1.1')
+            with self.assertRaises(ValueError):
+                merge.validate({'Cargo.lock': files['Cargo.lock']}, 'sdk-sync/v1.1.0')
+            files['Cargo.lock'] = (old_lock, new_lock + '\ndependencies = ["changed"]')
+            with self.assertRaises(ValueError):
+                merge.validate(files, 'sdk-sync/v1.1.0')
+
+    def test_owner_scope(self):
+        with patch.dict(os.environ, GITHUB_REPOSITORY='drobilica/pupinUI'):
+            self.assertTrue(merge.permitted('drobilica', 'sdk-sync/v1.2.3'))
+            self.assertFalse(merge.permitted('other', 'sdk-sync/v1.2.3'))
+            self.assertFalse(merge.permitted('drobilica', 'sdk-sync/v1.2.3-extra'))
+            self.assertFalse(merge.permitted('drobilica', 'dependabot/cargo/utilities'))
+        with patch.dict(os.environ, GITHUB_REPOSITORY='drobilica/pupin-sdk'):
+            self.assertFalse(merge.permitted('drobilica', 'sdk-sync/v1.2.3'))
+
     def test_daily_retry(self):
         pr = dict(user=dict(login='dependabot[bot]'), draft=False,
                   head=dict(ref='dependabot/cargo/utilities', sha='abc'))
